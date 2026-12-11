@@ -185,9 +185,9 @@ class LoanEmiCutoffTests(unittest.TestCase):
         start = date(2026, 10, 1)
         self.assertEqual(loan_eligible_emi_months(start, date(2026, 11, 1), 10), 1)
         self.assertEqual(loan_eligible_emi_months(start, date(2026, 11, 10), 10), 1)
-        self.assertEqual(loan_eligible_emi_months(start, date(2026, 11, 11), 10), 2)
+        self.assertEqual(loan_eligible_emi_months(start, date(2026, 11, 11), 10), 1)
         self.assertEqual(loan_emi_month_key(start, date(2026, 11, 10), 10), "2026-10")
-        self.assertEqual(loan_emi_month_key(start, date(2026, 11, 11), 10), "2026-11")
+        self.assertEqual(loan_emi_month_key(start, date(2026, 11, 11), 10), "2026-10")
 
     def test_emi_cutoff_handles_year_boundary_and_origination_month(self):
         from app.accounting_engine import loan_eligible_emi_months, loan_emi_month_key
@@ -220,13 +220,25 @@ class LoanEmiCutoffTests(unittest.TestCase):
         start = date(2026, 10, 11)
         self.assertEqual(loan_eligible_emi_months(start, date(2026, 10, 11), 10), 0)
         self.assertEqual(loan_eligible_emi_months(start, date(2026, 11, 10), 10), 1)
-        self.assertEqual(loan_eligible_emi_months(start, date(2026, 11, 11), 10), 2)
+        self.assertEqual(loan_eligible_emi_months(start, date(2026, 11, 11), 10), 1)
         self.assertEqual(loan_emi_month_key(start, date(2026, 11, 10), 10), '2026-10')
-        self.assertEqual(loan_emi_month_key(start, date(2026, 11, 11), 10), '2026-11')
+        self.assertEqual(loan_emi_month_key(start, date(2026, 11, 11), 10), '2026-10')
 
     def test_due_date_boundary_for_loan_issued_on_october_11(self):
         from app.accounting_engine import loan_eligible_emi_months
         start = date(2026, 10, 11)
         self.assertEqual(loan_eligible_emi_months(start, date(2026, 11, 1), 10), 1)
         self.assertEqual(loan_eligible_emi_months(start, date(2026, 11, 10), 10), 1)
-        self.assertEqual(loan_eligible_emi_months(start, date(2026, 11, 11), 10), 2)
+        self.assertEqual(loan_eligible_emi_months(start, date(2026, 11, 11), 10), 1)
+
+
+def test_emi_cycle_does_not_advance_on_the_11th():
+    from app.accounting_engine import loan_eligible_emi_months, loan_emi_month_key
+    start = date(2026, 11, 5)
+    # Both dates belong to the same EMI cycle; only the late penalty changes.
+    assert loan_eligible_emi_months(start, date(2026, 12, 10), 10) == 1
+    assert loan_eligible_emi_months(start, date(2026, 12, 11), 10) == 1
+    assert loan_emi_month_key(start, date(2026, 12, 10), 10) == '2026-11'
+    assert loan_emi_month_key(start, date(2026, 12, 11), 10) == '2026-11'
+    # Disbursement month itself never creates a due EMI.
+    assert loan_eligible_emi_months(start, date(2026, 11, 30), 10) == 0

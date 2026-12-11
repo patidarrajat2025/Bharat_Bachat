@@ -53,6 +53,9 @@ async def create_indexes():
     await d.users.create_index("phone", unique=True)
     await d.users.create_index([("tenant_id", 1), ("role", 1)])
     await d.users.create_index([("tenant_id", 1), ("member_id", 1)])
+    # One latest-login row per user across all roles and tenants.
+    await d.login_activities.create_index("userId", unique=True, name="login_activity_user_unique")
+    await d.login_activities.create_index([("lastLoginAt", -1)], name="login_activity_last_login_desc")
     await d.tenants.create_index("name", unique=True)
     await d.tenants.create_index("code", unique=True)
 

@@ -69,18 +69,17 @@ def allocate_minor(total_minor: int, numerator: int, denominator: int) -> int:
 def loan_eligible_emi_months(start_date: date, payment_date: date, due_day: int = 10) -> int:
     """Number of contractual EMI months eligible on a selected payment date.
 
-    Days 1..due_day settle the preceding EMI cycle; the next cycle becomes
-    eligible on due_day + 1. The origination month is EMI month one and dates
-    before that first cycle never create a negative/early installment.
+    The selected calendar month is the only billing cycle eligible for
+    collection. Days 1..due_day and days after the grace cutoff continue to
+    refer to that same cycle; crossing the cutoff changes penalty only, never
+    pulls the following month's EMI forward. The origination month has no EMI.
     """
-    due = min(max(1, int(due_day or 10)), 31)
     month_delta = (payment_date.year - start_date.year) * 12 + payment_date.month - start_date.month
     # The origination month never creates an EMI, even when disbursed on/after
     # the 11th. First installment is due on the 10th of the following month.
     if month_delta <= 0:
         return 0
-    elapsed = month_delta + (1 if payment_date.day > due else 0)
-    return max(0, elapsed)
+    return max(0, month_delta)
 
 
 def loan_emi_month_key(start_date: date, payment_date: date, due_day: int = 10) -> str:

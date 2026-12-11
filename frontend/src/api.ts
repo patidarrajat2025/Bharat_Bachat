@@ -126,6 +126,7 @@ export const api={
  deleteProfileImage:()=>request<any>('/auth/profile-image',{method:'DELETE'}),
  changePassword:(body:any)=>request<any>('/auth/change-password',{method:'POST',body:JSON.stringify(body)}),
  tenants:()=>request<Tenant[]>('/super-admin/tenants'),
+ userActivity:()=>request<Array<{userId:string;name:string;lastLoginAt:string}>>('/super-admin/user-activity'),
  createTenant:(body:any)=>request<any>('/super-admin/tenants',{method:'POST',body:JSON.stringify(body)}),
  uploadTenantLogo:(id:string,file:File)=>{const fd=new FormData();fd.append('file',file);return request<any>(`/super-admin/tenants/${id}/logo`,{method:'POST',body:fd})},
  uploadGroupLogo:(id:string,file:File)=>{const fd=new FormData();fd.append('file',file);return request<any>(`/group/${id}/logo`,{method:'POST',body:fd})},

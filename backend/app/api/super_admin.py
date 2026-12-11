@@ -15,6 +15,23 @@ def serialize(d):
     if x.get("tenant_id"): x["tenant_id"]=str(x["tenant_id"])
     x.pop("password_hash",None); return x
 
+@router.get("/user-activity")
+async def user_activity(user=Depends(require_roles("super_admin"))):
+    """Return the latest successful login for every user; super-admin only."""
+    rows = await get_db().login_activities.find(
+        {}, {"_id": 0, "userId": 1, "name": 1, "lastLoginAt": 1}
+    ).sort("lastLoginAt", -1).to_list(10000)
+    # Motor/PyMongo commonly decodes BSON UTC datetimes as naive UTC values.
+    # Emit an explicit UTC offset so browsers never interpret them as local time.
+    for row in rows:
+        value = row.get("lastLoginAt")
+        if isinstance(value, datetime):
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            row["lastLoginAt"] = value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return rows
+
+
 @router.get("/tenants")
 async def tenants(user=Depends(require_roles("super_admin"))):
     return [serialize(x) for x in await get_db().tenants.find().sort("created_at",-1).to_list(1000)]

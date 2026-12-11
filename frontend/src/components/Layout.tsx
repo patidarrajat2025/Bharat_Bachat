@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { Link, useLocation } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, BarChart3, BookOpen, ChevronDown, CreditCard, FileText, Home, LogOut, MoreHorizontal, Receipt, ShieldCheck, Smartphone, UserCircle, Users, WalletCards, X, Bell, Settings, Sun, Moon, Palette, Check, ArrowDownToLine, ArrowUpFromLine, Info } from 'lucide-react';
+import { ArrowLeft, BarChart3, BookOpen, ChevronDown, CreditCard, FileText, Home, LogOut, MoreHorizontal, Receipt, ShieldCheck, Smartphone, UserCircle, Users, WalletCards, X, Bell, Settings, Sun, Moon, Palette, Check, ArrowDownToLine, ArrowUpFromLine, Info, UserRound } from 'lucide-react';
 import { useStore } from '../store';
 import { tr, trError, trDynamic, appLocale } from '../i18n';
 import { api } from '../api';
@@ -124,7 +124,7 @@ export function Layout({children}:{children:ReactNode}){
         <div className="sheet-handle"/>
         <div className="sheet-head"><div><b>{t('more')}</b><span>{tenant?.name||''}</span></div><button type="button" className="icon-btn" onClick={()=>setMore(false)}><X size={19}/></button></div>
         <div className="more-grid">
-          {secondary.map(([to,label,Icon])=><Link key={to} to={to} className={`more-item ${loc.pathname===to || (to!=='/dashboard' && loc.pathname.startsWith(`${to}/`))?'is-active':''}`}><Icon size={21}/><span>{t(label)}</span></Link>)}<Link to="/user-guide" className={`more-item ${loc.pathname==='/user-guide'?'is-active':''}`}><BookOpen size={21}/><span>{tr('App User Guide')}</span></Link><Link to="/formulas" className={`more-item ${loc.pathname==='/formulas'?'is-active':''}`}><FileText size={21}/><span>{tr('Formulas')}</span></Link>{['group_admin','admin'].includes(String(user?.role||''))&&<Link to="/admin?tab=settings" className={`more-item ${loc.pathname==='/admin'&&new URLSearchParams(loc.search).get('tab')==='settings'?'is-active':''}`}><Settings size={21}/><span>{tr('Loan & Kist Settings')}</span></Link>}{!['group_admin','admin'].includes(String(user?.role||''))&&<button type="button" className="more-item" onClick={()=>{setMore(false);setSettings(true)}}><Settings size={21}/><span>{tr('Settings')}</span></button>}
+          {secondary.map(([to,label,Icon])=><Link key={to} to={to} className={`more-item ${loc.pathname===to || (to!=='/dashboard' && loc.pathname.startsWith(`${to}/`))?'is-active':''}`}><Icon size={21}/><span>{t(label)}</span></Link>)}{user?.role==='super_admin'&&<Link to="/user-activity" className={`more-item ${loc.pathname==='/user-activity'?'is-active':''}`}><UserRound size={21}/><span>{tr('User Activity')}</span></Link>}<Link to="/user-guide" className={`more-item ${loc.pathname==='/user-guide'?'is-active':''}`}><BookOpen size={21}/><span>{tr('App User Guide')}</span></Link><Link to="/formulas" className={`more-item ${loc.pathname==='/formulas'?'is-active':''}`}><FileText size={21}/><span>{tr('Formulas')}</span></Link>{['group_admin','admin'].includes(String(user?.role||''))&&<Link to="/admin?tab=settings" className={`more-item ${loc.pathname==='/admin'&&new URLSearchParams(loc.search).get('tab')==='settings'?'is-active':''}`}><Settings size={21}/><span>{tr('Loan & Kist Settings')}</span></Link>}{!['group_admin','admin'].includes(String(user?.role||''))&&<button type="button" className="more-item" onClick={()=>{setMore(false);setSettings(true)}}><Settings size={21}/><span>{tr('Settings')}</span></button>}
         </div>
       </div>
     </div>}

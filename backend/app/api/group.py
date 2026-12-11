@@ -1267,22 +1267,42 @@ async def monthly_kist_bulk_status(tenant_id: str, period: str, page: int = 1, p
         key=x.get("_id") or {}; paid_minor=int(x.get("paid_minor",0) or 0); sid=key.get("share_id")
         if sid: paid_by_share[str(sid)]=paid_minor
         elif key.get("member_id") is not None and key.get("share_no") is not None: paid_by_legacy[(str(key["member_id"]),int(key["share_no"]))]=paid_minor
+    # Read the already-posted penalty ledger for this billing period. These
+    # values are historical facts; the pending UI separately previews a penalty
+    # for its currently selected collection date without mutating transactions.
+    penalty_rows=await db.transactions.aggregate([
+        {"$match":{"tenant_id":tenant_id,"period":period,"$or":[
+            {"type":"penalty","payment_category":"bc"},
+            {"type":"reversal","original_type":"penalty","payment_category":"bc"},
+        ]}},
+        {"$group":{"_id":{"member_id":"$member_id","share_id":"$share_id","share_no":"$share_no"},"amount_minor":{"$sum":_mongo_amount_minor_expr()}}},
+    ]).to_list(None)
+    penalty_by_share={}; penalty_by_legacy={}
+    for item in penalty_rows:
+        key=item.get("_id") or {}; mid=str(key.get("member_id") or ""); sid=key.get("share_id")
+        amount_minor=int(item.get("amount_minor",0) or 0)
+        if sid: penalty_by_share[str(sid)]=amount_minor
+        elif mid and key.get("share_no") is not None:
+            legacy_key=(mid,int(key["share_no"]))
+            penalty_by_legacy[legacy_key]=penalty_by_legacy.get(legacy_key,0)+amount_minor
     out=[]
     for member in members:
         rows=[]
         for sh in shares_by_member.get(str(member["_id"]),[]):
             paid_minor=max(0,int(paid_by_share.get(str(sh["_id"]),0))+int(paid_by_legacy.get((str(member["_id"]),int(sh["share_no"])),0)))
             remaining_minor=max(0,expected_minor-paid_minor); paid=float(from_minor(paid_minor)); remaining=float(from_minor(remaining_minor))
-            rows.append({"share_id":str(sh["_id"]),"share_no":int(sh["share_no"]),"expected_amount":expected,"paid_amount":paid,"remaining_amount":remaining,"status":"paid" if remaining_minor<=0 else ("partial" if paid_minor>0 else "pending")})
+            penalty_minor=int(penalty_by_share.get(str(sh["_id"]),0))+int(penalty_by_legacy.get((str(member["_id"]),int(sh["share_no"])),0))
+            rows.append({"share_id":str(sh["_id"]),"share_no":int(sh["share_no"]),"expected_amount":expected,"paid_amount":paid,"remaining_amount":remaining,"penalty_paid":float(from_minor(penalty_minor)),"status":"paid" if remaining_minor<=0 else ("partial" if paid_minor>0 else "pending")})
         expected_total=float(from_minor(expected_minor*len(rows)))
         paid_total=float(from_minor(sum(to_minor(x["paid_amount"]) for x in rows)))
         remaining_total=float(from_minor(sum(to_minor(x["remaining_amount"]) for x in rows)))
         member_status="paid" if rows and all(x["status"]=="paid" for x in rows) else "pending" if rows and all(x["status"]=="pending" for x in rows) else "partial"
-        out.append({"member_id":str(member["_id"]),"name":f'{member.get("first_name","")} {member.get("last_name","")}'.strip(),"phone":member.get("phone",""),"shares":rows,"shares_count":len(rows),"expected_total":expected_total,"paid_total":paid_total,"remaining_total":remaining_total,"status":member_status})
+        paid_penalty_total=round(sum(float(x.get("penalty_paid",0) or 0) for x in rows),2)
+        out.append({"member_id":str(member["_id"]),"name":f'{member.get("first_name","")} {member.get("last_name","")}'.strip(),"phone":member.get("phone",""),"shares":rows,"shares_count":len(rows),"expected_total":expected_total,"paid_total":paid_total,"remaining_total":remaining_total,"penalty_paid":paid_penalty_total,"status":member_status})
     collected=[x for x in out if x["status"]=="paid"]
     pending=[x for x in out if x["status"]=="pending"]
     partial=[x for x in out if x["status"]=="partial"]
-    return {"period":period,"kist_per_share":expected,"members":out,"total_members":total_members,"page":page,"page_size":page_size,"has_more":page*page_size<total_members,"collected":collected,"pending":pending,"partial":partial,"total_collected":round(sum(x["paid_total"] for x in collected),2),"total_pending":round(sum(x["remaining_total"] for x in pending),2),"total_partial":round(sum(x["paid_total"] for x in partial),2)}
+    return {"period":period,"kist_per_share":expected,"bc_due_date":int(tenant.get("bc_due_date",10) or 10),"bc_per_day_penalty":float(tenant.get("bc_per_day_penalty",0) or 0),"members":out,"total_members":total_members,"page":page,"page_size":page_size,"has_more":page*page_size<total_members,"collected":collected,"pending":pending,"partial":partial,"total_collected":round(sum(x["paid_total"] for x in collected),2),"total_pending":round(sum(x["remaining_total"] for x in pending),2),"total_partial":round(sum(x["paid_total"] for x in partial),2),"total_collected_penalty":round(sum(x["penalty_paid"] for x in collected),2),"total_pending_penalty_paid":round(sum(x["penalty_paid"] for x in pending),2)}
 
 @router.post("/{tenant_id}/monthly-kist-bulk")
 async def monthly_kist_bulk(tenant_id: str, body: BulkMonthlyKistCreate, user=Depends(admin_user)):

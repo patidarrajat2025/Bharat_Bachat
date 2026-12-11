@@ -1,3 +1,5 @@
+import asyncio
+from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File
 from ..db import get_db
 from ..models import LoginRequest, ChangePassword
@@ -8,6 +10,27 @@ from ..core.config import settings
 from ..share_service import ensure_member_shares, ensure_group_admin_member
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+async def _record_login_activity(user):
+    """Best-effort login audit; failures must never affect authentication."""
+    try:
+        db = get_db()
+        user_id = str(user.get("_id"))
+        now = datetime.now(timezone.utc)
+        await db.login_activities.update_one(
+            {"userId": user_id},
+            {"$set": {
+                "userId": user_id,
+                "name": str(user.get("name") or ""),
+                "role": str(user.get("role") or ""),
+                "lastLoginAt": now,
+                "updatedAt": now,
+            }, "$setOnInsert": {"createdAt": now}},
+            upsert=True,
+        )
+    except Exception:
+        # Activity tracking is deliberately non-critical to login availability.
+        return
 
 async def _user_payload(user):
     db=get_db()
@@ -89,6 +112,9 @@ async def login(body: LoginRequest):
         await db.users.update_one({"_id": user["_id"]}, {"$set": {"phone": canonical_phone}})
         user["phone"] = canonical_phone
 
+    # Run the best-effort audit write in the background so MongoDB latency or
+    # an audit failure cannot delay or block the successful login response.
+    asyncio.create_task(_record_login_activity(user))
     token = create_access_token(str(user["_id"]), user["role"], str(user.get("tenant_id")) if user.get("tenant_id") else None, user.get("password_changed_at"))
     return {"access_token": token, "token_type": "bearer", "user": await _user_payload(user)}
 
