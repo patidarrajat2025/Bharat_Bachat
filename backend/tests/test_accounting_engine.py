@@ -198,6 +198,24 @@ class RepaymentDueCycleCompatibilityTests(unittest.TestCase):
             {"emi_months_covered": [None], "payment_month": "2026-12"}, 550000, "2026-12-10")
         self.assertEqual(rows[0]["due_month"], "2026-12")
 
+    def test_yogesh_soni_november_and_december_repayments_cover_their_due_cycles(self):
+        transactions = [
+            {
+                "emi_months_covered": [{"emi_month": "2026-10", "due_month": "2026-11", "amount_minor": 550000}],
+                "emi_month": "2026-10", "payment_month": "2026-11",
+            },
+            {
+                "emi_months_covered": [{"emi_month": "2026-11", "due_month": "2026-12", "amount_minor": 550000}],
+                "emi_month": "2026-11", "payment_month": "2026-12",
+            },
+        ]
+        paid_by_due_month = {}
+        for tx, paid_minor, date_key in zip(transactions, (550000, 550000), ("2026-11-10", "2026-12-10")):
+            for allocation in repayment_due_cycle_allocations(tx, paid_minor, date_key):
+                key = allocation["due_month"]
+                paid_by_due_month[key] = paid_by_due_month.get(key, 0) + allocation["amount_minor"]
+        self.assertEqual(paid_by_due_month, {"2026-11": 550000, "2026-12": 550000})
+
 
 class LoanEmiCutoffTests(unittest.TestCase):
     def test_emi_cutoff_keeps_previous_month_through_due_day(self):

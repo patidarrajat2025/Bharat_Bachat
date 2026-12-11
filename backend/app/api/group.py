@@ -2246,6 +2246,11 @@ async def accounting_view(tenant_id:str, view:str, period:str|None=None, account
         # and all mutation endpoints remain role-protected.
         loan_query={"tenant_id":tenant_id,"status":"active"}
         rows=await db.loans.find(loan_query).sort("created_at",-1).to_list(5000)
+        # This accounting read model powers the Active Loans UI, which calculates
+        # current EMI due and penalty in the frontend. Attach the same read-only
+        # repayment-cycle coverage as the /loans and /group-loans endpoints so
+        # already-paid installments are not misreported as due/overdue here.
+        await _attach_emi_payment_coverage(tenant_id, rows)
         mids=[parse_oid(str(x.get("member_id"))) for x in rows if parse_oid(str(x.get("member_id")))]
         members={str(m["_id"]):m for m in await db.members.find({"tenant_id":tenant_id,"_id":{"$in":mids}}).to_list(len(mids) or 1)}
         out=[]
