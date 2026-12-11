@@ -2629,14 +2629,69 @@ async def create_loan(tenant_id:str,body:LoanCreate,user=Depends(admin_user)):
     finally:
         await release_operation_lock(lock_key)
 
+async def _attach_emi_payment_coverage(tenant_id: str, loan_rows: list[dict]) -> list[dict]:
+    """Attach read-only EMI-cycle payment facts for accurate due previews.
+
+    Historical transactions are never modified. Coverage is derived from the
+    persisted repayment metadata, with a compatibility fallback for legacy rows.
+    """
+    if not loan_rows:
+        return loan_rows
+    db = get_db()
+    loan_ids = [str(row.get("_id")) for row in loan_rows if row.get("_id")]
+    tx_rows = await db.transactions.find(
+        {"tenant_id": tenant_id, "loan_id": {"$in": loan_ids}, "type": "loan_repayment"},
+        {"loan_id": 1, "emi_months_covered": 1, "emi_month": 1, "payment_month": 1,
+         "date": 1, "principal_repaid": 1, "principal_repaid_minor": 1,
+         "loan_interest_collected": 1, "loan_interest_minor": 1}
+    ).to_list(20000)
+    coverage_by_loan: dict[str, list[dict]] = {loan_id: [] for loan_id in loan_ids}
+    for tx in tx_rows:
+        loan_id = str(tx.get("loan_id") or "")
+        if loan_id not in coverage_by_loan:
+            continue
+        paid_minor = (int(tx["principal_repaid_minor"]) if tx.get("principal_repaid_minor") is not None
+                      else to_minor(tx.get("principal_repaid", tx.get("principal", 0)) or 0))
+        paid_minor += (int(tx["loan_interest_minor"]) if tx.get("loan_interest_minor") is not None
+                       else to_minor(tx.get("loan_interest_collected", tx.get("interest", 0)) or 0))
+        tx_date = tx.get("date")
+        if hasattr(tx_date, "date"):
+            tx_date_key = tx_date.date().isoformat()
+        else:
+            tx_date_key = str(tx_date or tx.get("created_at") or "")[:10]
+        covered = tx.get("emi_months_covered") or []
+        if covered:
+            for item in covered:
+                due_month = str(item.get("due_month") or "")[:7]
+                amount_minor = int(item.get("amount_minor") or 0)
+                if due_month and amount_minor:
+                    coverage_by_loan[loan_id].append({"due_month": due_month, "amount_minor": amount_minor, "date": tx_date_key})
+        elif tx.get("emi_month"):
+            try:
+                year, month = map(int, str(tx["emi_month"])[:7].split("-"))
+                index = year * 12 + month
+                due_month = f"{index // 12:04d}-{index % 12 + 1:02d}"
+            except Exception:
+                due_month = ""
+            if due_month and paid_minor:
+                coverage_by_loan[loan_id].append({"due_month": due_month, "amount_minor": paid_minor, "date": tx_date_key})
+        else:
+            due_month = str(tx.get("payment_month") or tx_date_key)[:7]
+            if due_month and paid_minor:
+                coverage_by_loan[loan_id].append({"due_month": due_month, "amount_minor": paid_minor, "date": tx_date_key})
+    for row in loan_rows:
+        row["emi_payment_coverage"] = coverage_by_loan.get(str(row.get("_id")), [])
+    return loan_rows
+
+
 @router.get("/{tenant_id}/loans")
 async def loans(tenant_id:str,member_id:str|None=None,user=Depends(current_user),page:int|None=None,page_size:int=10):
     await tenant_guard(user,tenant_id); db=get_db(); q={"tenant_id":tenant_id}
     if user["role"]=="member": q["member_id"]=str(user.get("member_id"))
     elif member_id: q["member_id"]=member_id
     if page is None:
-        rows=await db.loans.find(q).sort([("created_at",-1),("_id",-1)]).limit(200).to_list(200); return [serialize(x) for x in rows]
-    page=max(1,page); page_size=max(1,min(page_size,50)); rows=await db.loans.find(q).sort([("created_at",-1),("_id",-1)]).skip((page-1)*page_size).limit(page_size).to_list(page_size)
+        rows=await db.loans.find(q).sort([("created_at",-1),("_id",-1)]).limit(200).to_list(200); await _attach_emi_payment_coverage(tenant_id, rows); return [serialize(x) for x in rows]
+    page=max(1,page); page_size=max(1,min(page_size,50)); rows=await db.loans.find(q).sort([("created_at",-1),("_id",-1)]).skip((page-1)*page_size).limit(page_size).to_list(page_size); await _attach_emi_payment_coverage(tenant_id, rows)
     mids=[]
     for x in rows:
         if x.get("member_id"):
@@ -2678,6 +2733,7 @@ async def support_contacts(tenant_id: str, user=Depends(current_user)):
 async def group_loans(tenant_id:str,user=Depends(current_user)):
     await tenant_guard(user,tenant_id); db=get_db()
     rows=await db.loans.find({"tenant_id":tenant_id}).sort("created_at",-1).to_list(5000)
+    await _attach_emi_payment_coverage(tenant_id, rows)
     member_ids=[]
     for r in rows:
         try: member_ids.append(parse_oid(str(r.get("member_id"))))
