@@ -1,6 +1,6 @@
 import unittest
 from datetime import date
-from app.accounting_engine import to_minor, from_minor, simple_interest_minor, allocate_kist_payment, profit_components, profit_minor, monthly_overdue_penalty_minor, assert_idempotent_match, allocate_minor, net_profit_from_buckets_minor, financial_feed_source_key, bc_penalty_chargeable_days, allocate_emi_cycle_coverage
+from app.accounting_engine import to_minor, from_minor, simple_interest_minor, allocate_kist_payment, profit_components, profit_minor, monthly_overdue_penalty_minor, assert_idempotent_match, allocate_minor, net_profit_from_buckets_minor, financial_feed_source_key, bc_penalty_chargeable_days, allocate_emi_cycle_coverage, repayment_due_cycle_allocations
 
 class AccountingEngineTests(unittest.TestCase):
     def test_kist_partial_payment_and_bulk_cap_are_exact(self):
@@ -178,6 +178,26 @@ def test_early_full_settlement_waives_future_month_interest():
     assert not loan_settlement_is_complete(1, current_month_interest, current_month_interest)
     # Full-tenure settlement still closes when all contractual interest has been paid.
     assert loan_settlement_is_complete(0, expected_full_tenure_interest, expected_full_tenure_interest)
+
+class RepaymentDueCycleCompatibilityTests(unittest.TestCase):
+    def test_explicit_cycle_coverage_is_preferred(self):
+        rows = repayment_due_cycle_allocations(
+            {"emi_months_covered": [{"due_month": "2026-12", "amount_minor": 550000}],
+             "emi_month": "2026-11", "payment_month": "2026-12"},
+            550000, "2026-12-10")
+        self.assertEqual(rows, [{"due_month": "2026-12", "amount_minor": 550000, "date": "2026-12-10"}])
+
+    def test_invalid_nonempty_coverage_falls_back_to_legacy_emi_month(self):
+        rows = repayment_due_cycle_allocations(
+            {"emi_months_covered": [{}], "emi_month": "2026-11"}, 550000, "2026-12-10")
+        self.assertEqual(rows[0]["due_month"], "2026-12")
+        self.assertEqual(rows[0]["amount_minor"], 550000)
+
+    def test_legacy_payment_month_is_last_fallback(self):
+        rows = repayment_due_cycle_allocations(
+            {"emi_months_covered": [None], "payment_month": "2026-12"}, 550000, "2026-12-10")
+        self.assertEqual(rows[0]["due_month"], "2026-12")
+
 
 class LoanEmiCutoffTests(unittest.TestCase):
     def test_emi_cutoff_keeps_previous_month_through_due_day(self):

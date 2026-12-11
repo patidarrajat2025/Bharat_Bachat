@@ -121,6 +121,45 @@ def contractual_interest_accrued_minor(total_interest_minor: int, elapsed_months
     return min(total, allocate_minor(total, elapsed, tenure))
 
 
+def repayment_due_cycle_allocations(row: dict, paid_minor: int, tx_date_key: str = "") -> list[dict]:
+    """Normalize current and legacy repayment metadata to due-month coverage.
+
+    Explicit per-cycle coverage wins. If legacy/migrated coverage entries are
+    present but unusable, fall back to EMI/payment month metadata. This is a
+    read-only reconstruction and never changes persisted financial records.
+    """
+    allocations: list[dict] = []
+    for item in row.get("emi_months_covered") or []:
+        if not isinstance(item, dict):
+            continue
+        due_month = str(item.get("due_month") or "")[:7]
+        try:
+            amount = int(item.get("amount_minor") or 0)
+        except (TypeError, ValueError):
+            amount = 0
+        if due_month and amount > 0:
+            allocations.append({"due_month": due_month, "amount_minor": amount, "date": tx_date_key})
+    if allocations:
+        return allocations
+
+    emi_month = str(row.get("emi_month") or "")[:7]
+    if emi_month:
+        try:
+            year, month = map(int, emi_month.split("-"))
+            if 1 <= month <= 12:
+                index = year * 12 + month
+                due_month = f"{index // 12:04d}-{index % 12 + 1:02d}"
+                if paid_minor > 0:
+                    return [{"due_month": due_month, "amount_minor": int(paid_minor), "date": tx_date_key}]
+        except (TypeError, ValueError):
+            pass
+
+    payment_month = str(row.get("payment_month") or tx_date_key or "")[:7]
+    if payment_month and paid_minor > 0:
+        return [{"due_month": payment_month, "amount_minor": int(paid_minor), "date": tx_date_key}]
+    return []
+
+
 def assert_idempotent_match(existing: dict, *, tenant_id: str, member_id, typ: str,
                             amount_minor: int, account, extra: dict) -> None:
     """Ensure a retry key is not reused for a materially different operation."""

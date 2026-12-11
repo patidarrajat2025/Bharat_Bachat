@@ -12,7 +12,7 @@ from ..db import get_db, backfill_financial_feed
 from ..deps import current_user, tenant_guard, require_roles, parse_oid
 from ..models import *
 from ..services import tenant_summary, analytics
-from ..accounting_engine import monthly_overdue_penalty_minor, to_minor, from_minor, simple_interest_minor, contractual_interest_accrued_minor, loan_settlement_is_complete, allocate_kist_payment, profit_components, net_profit_from_buckets_minor, assert_idempotent_match, allocate_minor, financial_feed_source_key, bc_penalty_chargeable_days, loan_eligible_emi_months, loan_emi_month_key, allocate_emi_cycle_coverage
+from ..accounting_engine import monthly_overdue_penalty_minor, to_minor, from_minor, simple_interest_minor, contractual_interest_accrued_minor, loan_settlement_is_complete, allocate_kist_payment, profit_components, net_profit_from_buckets_minor, assert_idempotent_match, allocate_minor, financial_feed_source_key, bc_penalty_chargeable_days, loan_eligible_emi_months, loan_emi_month_key, allocate_emi_cycle_coverage, repayment_due_cycle_allocations
 from ..journal import build_journal, build_expense_journal, reverse_journal
 from ..audit import audit
 from ..core.config import settings
@@ -2659,26 +2659,7 @@ async def _attach_emi_payment_coverage(tenant_id: str, loan_rows: list[dict]) ->
             tx_date_key = tx_date.date().isoformat()
         else:
             tx_date_key = str(tx_date or tx.get("created_at") or "")[:10]
-        covered = tx.get("emi_months_covered") or []
-        if covered:
-            for item in covered:
-                due_month = str(item.get("due_month") or "")[:7]
-                amount_minor = int(item.get("amount_minor") or 0)
-                if due_month and amount_minor:
-                    coverage_by_loan[loan_id].append({"due_month": due_month, "amount_minor": amount_minor, "date": tx_date_key})
-        elif tx.get("emi_month"):
-            try:
-                year, month = map(int, str(tx["emi_month"])[:7].split("-"))
-                index = year * 12 + month
-                due_month = f"{index // 12:04d}-{index % 12 + 1:02d}"
-            except Exception:
-                due_month = ""
-            if due_month and paid_minor:
-                coverage_by_loan[loan_id].append({"due_month": due_month, "amount_minor": paid_minor, "date": tx_date_key})
-        else:
-            due_month = str(tx.get("payment_month") or tx_date_key)[:7]
-            if due_month and paid_minor:
-                coverage_by_loan[loan_id].append({"due_month": due_month, "amount_minor": paid_minor, "date": tx_date_key})
+        coverage_by_loan[loan_id].extend(repayment_due_cycle_allocations(tx, paid_minor, tx_date_key))
     for row in loan_rows:
         row["emi_payment_coverage"] = coverage_by_loan.get(str(row.get("_id")), [])
     return loan_rows
@@ -2977,22 +2958,13 @@ async def loan_payment(tenant_id:str,body:LoanPayment,user=Depends(admin_user)):
         for row in repayment_rows:
             principal_part=int(row["principal_repaid_minor"]) if row.get("principal_repaid_minor") is not None else to_minor(row.get("principal_repaid",0) or 0)
             interest_part=int(row["loan_interest_minor"]) if row.get("loan_interest_minor") is not None else to_minor(row.get("loan_interest_collected",0) or 0)
-            covered = row.get("emi_months_covered") or []
-            if covered:
-                for item in covered:
-                    cycle_key = str(item.get("due_month") or "")[:7]
-                    if cycle_key:
-                        paid_by_month[cycle_key]=paid_by_month.get(cycle_key,0)+int(item.get("amount_minor") or 0)
-            elif row.get("emi_month"):
-                # Compatibility for transactions created before multi-cycle coverage.
-                emi_y, emi_m = map(int, str(row["emi_month"])[:7].split("-"))
-                due_y, due_m = (emi_y + 1, 1) if emi_m == 12 else (emi_y, emi_m + 1)
-                month = f"{due_y:04d}-{due_m:02d}"
-                paid_by_month[month]=paid_by_month.get(month,0)+principal_part+interest_part
-            else:
-                # Legacy transactions stored payment_month as the due-cycle key.
-                month=str(row.get("payment_month") or (row.get("date").strftime("%Y-%m") if hasattr(row.get("date"),"strftime") else str(row.get("date") or "")[:7]))
-                paid_by_month[month]=paid_by_month.get(month,0)+principal_part+interest_part
+            tx_date_value = row.get("date")
+            tx_date_key = (tx_date_value.strftime("%Y-%m-%d") if hasattr(tx_date_value, "strftime")
+                           else str(tx_date_value or row.get("created_at") or "")[:10])
+            allocations = repayment_due_cycle_allocations(row, principal_part + interest_part, tx_date_key)
+            for allocation in allocations:
+                cycle_key = allocation["due_month"]
+                paid_by_month[cycle_key] = paid_by_month.get(cycle_key, 0) + int(allocation["amount_minor"])
             penalty_already_minor += int(row["loan_penalty_minor"]) if row.get("loan_penalty_minor") is not None else to_minor(row.get("loan_penalty_collected",0) or 0)
         monthly_principal_minor=(principal_minor+tenure-1)//tenure
         monthly_interest_minor=(expected_contractual_minor+tenure-1)//tenure
