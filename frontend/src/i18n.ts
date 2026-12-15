@@ -592,6 +592,8 @@ Object.assign(hi, {
   "No support contacts are available yet.":"अभी संचालक संपर्क उपलब्ध नहीं हैं।",
 });
 Object.assign(en, {
+  "Principal Outstanding":"Principal Outstanding",
+  "Remaining Interest":"Remaining Interest",
   "Total Interest Collected":"Total Interest Collected",
   "Collected across all loans":"Collected across all loans",
   "Collected across displayed loans":"Collected across displayed loans",
@@ -659,6 +661,8 @@ Object.assign(hi, {
 
 
 Object.assign(hi, {
+  "Principal Outstanding":"बकाया मूलधन",
+  "Remaining Interest":"शेष ब्याज",
   "Principal reduction (estimate, before penalty)":"मूलधन में अनुमानित कमी (जुर्माने से पहले)",
   "Repayment allocation order: applicable overdue penalty, accrued interest, then principal. The estimate above excludes any penalty; the server calculates and validates the exact split.":"भुगतान का क्रम: लागू विलंब जुर्माना, अर्जित ब्याज, फिर मूलधन। ऊपर का अनुमान जुर्माना शामिल नहीं करता; सर्वर सही विभाजन की गणना और पुष्टि करता है।"
 });

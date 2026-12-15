@@ -1800,6 +1800,14 @@ async def monthly_kist(tenant_id:str,body:MonthlyKistCreate,user=Depends(admin_u
         penalty_rows=await db.transactions.find({"_id":{"$in":[parse_oid(x) for x in penalty_ids]},"tenant_id":tenant_id},{"amount":1}).to_list(len(penalty_ids))
         penalty_amount=sum(float((prow or {}).get("amount",0) or 0) for prow in penalty_rows)
     await audit(tenant_id,user,"MONTHLY_KIST_BATCH_POSTED","member",body.member_id,{"period":body.period,"shares":len(results),"amount":float(from_minor(total_minor)),"bc_regular_kist_penalty_posted":bool(penalty_ids),"bc_regular_kist_penalty_shares":len(penalty_ids)},event_key=f"monthly-kist:{tenant_id}:{body.idempotency_key}" if body.idempotency_key else None)
+    if total_minor > 0:
+        async def _send_bc_payment_push():
+            try:
+                from ..push_notifications import notify_payment
+                await notify_payment({"_id": f"monthly-kist:{tenant_id}:{body.member_id}:{body.period}:{'-'.join(str(x.get('id')) for x in results)}", "tenant_id": tenant_id, "member_id": body.member_id, "type": "contribution", "payment_category": "monthly_kist", "amount": float(from_minor(total_minor)), "date": dt})
+            except Exception:
+                logger.exception("BC Kist payment push failed for member_id=%s", body.member_id)
+        asyncio.create_task(_send_bc_payment_push())
     return {"period":body.period,"member_id":body.member_id,"results":results,"total":float(from_minor(total_minor)),"bc_regular_kist_penalty":round(penalty_amount,2)}
 
 @router.post("/{tenant_id}/money-in")
@@ -3020,6 +3028,13 @@ async def loan_payment(tenant_id:str,body:LoanPayment,user=Depends(admin_user)):
         txid=await insert_tx(tenant_id,loan["member_id"],"loan_repayment",payment,body.account,user,loan_id=body.loan_id,principal=principal_paid,interest=interest_paid,loan_interest_collected=interest_paid,loan_penalty_collected=penalty_paid,principal_repaid=principal_paid,loan_penalty_key=penalty_key if penalty_paid else None,loan_interest_key=interest_key if interest_paid else None,overdue_days=overdue,per_day_penalty=per_day_penalty,interest_accrued_delta=new_interest,payment_month=payment_month_key,emi_month=emi_month_key,emi_months_covered=emi_months_covered,payment_category="loan_emi",date=dt,note=body.note,idempotency_key=body.idempotency_key)
         tx_doc=await db.transactions.find_one({"_id":parse_oid(txid),"tenant_id":tenant_id})
         updated=await _apply_loan_repayment_once(tenant_id,tx_doc)
+        async def _send_loan_payment_push():
+            try:
+                from ..push_notifications import notify_payment
+                await notify_payment(tx_doc)
+            except Exception:
+                logger.exception("Loan EMI payment push failed for transaction_id=%s", txid)
+        asyncio.create_task(_send_loan_payment_push())
         remaining_principal_minor=max(0,(int(updated["principal_minor"]) if updated.get("principal_minor") is not None else to_minor(updated.get("principal",0) or 0))-(int(updated["principal_paid_minor"]) if updated.get("principal_paid_minor") is not None else to_minor(updated.get("principal_paid",0) or 0)))
         expected_interest_minor=int(updated["expected_interest_minor"]) if updated.get("expected_interest_minor") is not None else to_minor(updated.get("expected_interest",0) or 0)
         interest_paid_total_minor=int(updated["interest_paid_minor"]) if updated.get("interest_paid_minor") is not None else to_minor(updated.get("interest_paid",0) or 0)

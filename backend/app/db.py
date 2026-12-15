@@ -133,6 +133,9 @@ async def create_indexes():
     # Notification list / source de-duplication.
     await d.notifications.create_index([("tenant_id", 1), ("recipient_role", 1), ("recipient_member_id", 1), ("dismissed", 1), ("created_at", -1)])
     await d.notifications.create_index([("tenant_id", 1), ("source_key", 1)], unique=True, sparse=True)
+    await d.push_subscriptions.create_index("endpoint", unique=True, name="push_endpoint_unique")
+    await d.push_subscriptions.create_index([("member_id", 1), ("tenant_id", 1), ("active", 1)])
+    await d.push_delivery_logs.create_index("event_key", unique=True, name="push_event_unique")
 
     # Recover pending journals and safely migrate legacy source rows that have no
     # journal marker. Unknown positive/negative transaction types go to suspense,

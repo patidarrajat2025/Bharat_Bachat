@@ -1,0 +1,194 @@
+"""Small Web Push service for member reminders and payment confirmations."""
+import asyncio
+import json
+import logging
+import os
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+from .db import get_db
+
+logger = logging.getLogger(__name__)
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def public_key():
+    return os.getenv("VAPID_PUBLIC_KEY", "").strip()
+
+
+def is_configured():
+    private_key = os.getenv("VAPID_PRIVATE_KEY", "").strip()
+    return bool(public_key() and private_key and os.path.isfile(private_key))
+
+
+def _send_one(subscription: dict, payload: dict):
+    from pywebpush import webpush, WebPushException
+    private_key = os.getenv("VAPID_PRIVATE_KEY", "").strip()
+    subject = os.getenv("VAPID_SUBJECT", "mailto:admin@bharatbachat.in").strip()
+    if not private_key:
+        raise RuntimeError("VAPID_PRIVATE_KEY is not configured")
+    try:
+        webpush(subscription_info=subscription, data=json.dumps(payload, ensure_ascii=False),
+                vapid_private_key=private_key, vapid_claims={"sub": subject}, ttl=3600)
+    except WebPushException as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status in (404, 410):
+            return "expired"
+        raise
+    return "sent"
+
+
+async def send_member_push(member_id: str, tenant_id: str, title: str, body: str, event_key: str):
+    """Best-effort, duplicate-safe push; never blocks or rolls back a payment."""
+    if not is_configured():
+        return
+    db = get_db()
+    config = await db.push_settings.find_one({"_id": "global"}) or {}
+    if not config.get("enabled", True) or (doc.get("type") == "contribution" and not config.get("bc_payment_confirmation", True)) or (doc.get("type") == "loan_repayment" and not config.get("loan_payment_confirmation", True)):
+        return
+    member = await db.members.find_one({"_id": _oid(member_id), "tenant_id": tenant_id}, {"_id": 1})
+    if not member:
+        return
+    now = datetime.now(timezone.utc)
+    # Event key unique index makes retries safe. This is only a push-delivery log.
+    try:
+        await db.push_delivery_logs.insert_one({"event_key": event_key, "member_id": member_id,
+            "tenant_id": tenant_id, "title": title, "body": body, "status": "pending", "created_at": now})
+    except Exception:
+        return
+    sent = 0
+    async for row in db.push_subscriptions.find({"member_id": member_id, "tenant_id": tenant_id, "active": True}):
+        try:
+            result = await asyncio.to_thread(_send_one, row["subscription"], {"title": title, "body": body, "url": "/dashboard"})
+            if result == "expired":
+                await db.push_subscriptions.update_one({"_id": row["_id"]}, {"$set": {"active": False}})
+            else:
+                sent += 1
+        except Exception:
+            logger.exception("Push delivery failed for member=%s", member_id)
+    await db.push_delivery_logs.update_one({"event_key": event_key}, {"$set": {"status": "sent" if sent else "no_active_subscription", "sent_count": sent, "completed_at": datetime.now(timezone.utc)}})
+
+
+def _oid(value):
+    from bson import ObjectId
+    try:
+        return ObjectId(str(value))
+    except Exception:
+        return None
+
+
+async def notify_payment(doc: dict):
+    """Called after a financial transaction is successfully finalized."""
+    typ = doc.get("type")
+    category = doc.get("payment_category")
+    if typ == "contribution" and category == "monthly_kist":
+        kind = "BC नियमित किस्त"
+    elif typ == "loan_repayment":
+        kind = "Loan EMI"
+    else:
+        return
+    db = get_db()
+    member = await db.members.find_one({"_id": _oid(doc.get("member_id")), "tenant_id": doc.get("tenant_id")})
+    if not member:
+        return
+    tenant = await db.tenants.find_one({"_id": _oid(doc.get("tenant_id"))})
+    name = " ".join(x for x in [member.get("first_name", ""), member.get("last_name", "")] if x).strip() or "सदस्य"
+    group = (tenant or {}).get("name") or "आपके BC Fund Group"
+    amount = float(doc.get("amount", 0) or 0)
+    dt = doc.get("date") or doc.get("created_at") or datetime.now(timezone.utc)
+    if isinstance(dt, datetime):
+        if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
+        date_text = dt.astimezone(IST).strftime("%d %B %Y")
+        month_text = dt.astimezone(IST).strftime("%B")
+    else:
+        date_text = str(dt)[:10]
+        month_text = datetime.now(IST).strftime("%B")
+    title = "भुगतान सफलतापूर्वक जमा हुआ"
+    body = (f"जय श्री सांवरिया सेठ जी की 🙏 बधाई हो {name} जी! आपके {group} की {month_text} माह की "
+            f"{kind} ₹{amount:,.2f} सफलतापूर्वक जमा हो चुकी है। भुगतान दिनांक: {date_text}. धन्यवाद! 🙏")
+    await send_member_push(str(member["_id"]), str(doc.get("tenant_id")), title, body, f"payment:{doc['_id']}")
+
+
+async def send_monthly_reminders(now=None):
+    """Send 3rd/8th reminders to members with a balance still unpaid."""
+    now = now or datetime.now(IST)
+    if now.hour < 9:
+        return
+    if not is_configured():
+        return
+    db = get_db()
+    settings = await db.push_settings.find_one({"_id": "global"}) or {}
+    if not settings.get("enabled", True): return
+    day3 = int(settings.get("day3", 3) or 3)
+    day8 = int(settings.get("day8", 8) or 8)
+    if now.day == day3:
+        day_flag = "day3_enabled"
+    elif now.day == day8:
+        day_flag = "day8_enabled"
+    else:
+        return
+    if not settings.get(day_flag, True): return
+    month_key = now.strftime("%Y-%m")
+    month_text = now.strftime("%B")
+    tenants = await db.tenants.find({"active": {"$ne": False}}).to_list(1000)
+    for tenant in tenants:
+        tid = str(tenant["_id"])
+        if settings.get("bc_enabled", True):
+            members = await db.members.find({"tenant_id": tid, "active": {"$ne": False}}).to_list(10000)
+            for member in members:
+                mid = str(member["_id"])
+                shares = await db.shares.count_documents({"tenant_id": tid, "member_id": mid, "status": "active"})
+                if not shares: continue
+                expected = float(tenant.get("kist_per_share", 500) or 500) * shares
+                start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+                end = datetime(now.year + (1 if now.month == 12 else 0), 1 if now.month == 12 else now.month + 1, 1, tzinfo=timezone.utc)
+                txs = await db.transactions.find({"tenant_id": tid, "member_id": mid, "$and": [
+                    {"$or": [{"type": "contribution"}, {"type": "reversal", "original_type": "contribution"}]},
+                    {"$or": [{"payment_category": "monthly_kist"}, {"payment_category": None}, {"payment_category": {"$exists": False}}]},
+                    {"$or": [{"period": month_key}, {"$and": [{"period": None}, {"date": {"$gte": start, "$lt": end}}]}]}
+                ]}, {"amount": 1, "amount_minor": 1}).to_list(1000)
+                paid_minor = sum(int(x.get("amount_minor")) if x.get("amount_minor") is not None else round(float(x.get("amount", 0) or 0) * 100) for x in txs)
+                remaining = max(0, round((round(expected * 100) - paid_minor) / 100, 2))
+                if remaining <= 0.009: continue
+                name = " ".join(x for x in [member.get("first_name", ""), member.get("last_name", "")] if x).strip() or "सदस्य"
+                body = (f"जय श्री सांवरिया सेठ जी की 🙏 नमस्ते {name} जी, आपके {tenant.get('name', 'BC Fund Group')} की "
+                        f"{month_text} माह की नियमित BC किस्त ₹{remaining:,.2f} अभी जमा होना बाकी है। कृपया 10 तारीख से पहले किस्त जमा कर दें, ताकि विलंब शुल्क (Penalty) से बचा जा सके। धन्यवाद! 🙏")
+                await send_member_push(mid, tid, "BC नियमित किस्त रिमाइंडर", body, f"reminder:bc:{tid}:{mid}:{month_key}:{now.day}")
+        if settings.get("loan_enabled", True):
+            loans = await db.loans.find({"tenant_id": tid, "status": "active"}).to_list(10000)
+            for loan in loans:
+                mid = str(loan.get("member_id") or "")
+                if not mid: continue
+                start_value = loan.get("start_date") or loan.get("created_at")
+                if isinstance(start_value, datetime):
+                    start_month = start_value.astimezone(IST).strftime("%Y-%m") if start_value.tzinfo else start_value.strftime("%Y-%m")
+                else:
+                    start_month = str(start_value or "")[:7]
+                if not start_month or month_key <= start_month: continue
+                months = max(1, int(loan.get("months", 1) or 1))
+                start_y, start_m = map(int, start_month.split("-"))
+                current_cycle = (now.year - start_y) * 12 + (now.month - start_m)
+                if current_cycle > months: continue
+                principal = float(loan.get("principal", 0) or 0)
+                expected_interest = float(loan.get("expected_interest", loan.get("interest_accrued", 0)) or 0)
+                emi = round((principal + expected_interest) / months, 2)
+                if emi <= 0: continue
+                from .accounting_engine import repayment_due_cycle_allocations, to_minor
+                repayments = await db.transactions.find({"tenant_id": tid, "loan_id": str(loan["_id"]), "type": "loan_repayment"},
+                    {"principal_repaid": 1, "principal_repaid_minor": 1, "loan_interest_collected": 1, "loan_interest_minor": 1,
+                     "emi_months_covered": 1, "emi_month": 1, "payment_month": 1, "date": 1, "created_at": 1}).to_list(5000)
+                paid_for_month = 0
+                for tx in repayments:
+                    paid_minor = int(tx.get("principal_repaid_minor") if tx.get("principal_repaid_minor") is not None else to_minor(tx.get("principal_repaid", 0) or 0))
+                    paid_minor += int(tx.get("loan_interest_minor") if tx.get("loan_interest_minor") is not None else to_minor(tx.get("loan_interest_collected", 0) or 0))
+                    tx_date = tx.get("date") or tx.get("created_at")
+                    tx_key = tx_date.date().isoformat() if isinstance(tx_date, datetime) else str(tx_date or "")[:10]
+                    paid_for_month += sum(a["amount_minor"] for a in repayment_due_cycle_allocations(tx, paid_minor, tx_key) if a["due_month"] == month_key)
+                remaining = max(0, round(emi - paid_for_month / 100, 2))
+                if remaining <= 0.009: continue
+                member = await db.members.find_one({"_id": _oid(mid), "tenant_id": tid})
+                if not member: continue
+                name = " ".join(x for x in [member.get("first_name", ""), member.get("last_name", "")] if x).strip() or "सदस्य"
+                body = (f"जय श्री सांवरिया सेठ जी की 🙏 नमस्ते {name} जी, आपके {tenant.get('name', 'BC Fund Group')} की "
+                        f"{month_text} माह की Loan EMI ₹{remaining:,.2f} अभी जमा होना बाकी है। कृपया 10 तारीख से पहले EMI जमा कर दें, ताकि विलंब शुल्क (Penalty) से बचा जा सके। धन्यवाद! 🙏")
+                await send_member_push(mid, tid, "Loan EMI रिमाइंडर", body, f"reminder:loan:{tid}:{loan['_id']}:{month_key}:{now.day}")

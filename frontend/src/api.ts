@@ -30,7 +30,7 @@ function logApiTiming(message:string, data?:unknown){
 function notifyMutationSuccess(method:string,path:string){
   if(typeof window==='undefined' || method==='GET') return;
   // Background notification acknowledgements are intentionally silent.
-  if(/\/notifications\/(?:[^/]+\/read|clear)$/.test(path)) return;
+  if(/\/notifications\/(?:[^/]+\/read|clear)$/.test(path) || /\/push\/subscribe$/.test(path)) return;
   const lang=document.documentElement.lang.toLowerCase().startsWith('hi');
   let message=lang?'बदलाव सफलतापूर्वक सहेजे गए':'Changes saved successfully';
   if(method==='DELETE') message=lang?'सफलतापूर्वक हटाया गया':'Deleted successfully';
@@ -127,6 +127,10 @@ export const api={
  changePassword:(body:any)=>request<any>('/auth/change-password',{method:'POST',body:JSON.stringify(body)}),
  tenants:()=>request<Tenant[]>('/super-admin/tenants'),
  userActivity:()=>request<Array<{userId:string;name:string;lastLoginAt:string}>>('/super-admin/user-activity'),
+ pushPublicKey:()=>request<{public_key:string;configured:boolean}>('/push/public-key'),
+ savePushSubscription:(subscription:any)=>request<any>('/push/subscribe',{method:'POST',body:JSON.stringify({subscription})}),
+ pushSettings:()=>request<any>('/push/settings'),
+ savePushSettings:(body:any)=>request<any>('/push/settings',{method:'PUT',body:JSON.stringify(body)}),
  createTenant:(body:any)=>request<any>('/super-admin/tenants',{method:'POST',body:JSON.stringify(body)}),
  uploadTenantLogo:(id:string,file:File)=>{const fd=new FormData();fd.append('file',file);return request<any>(`/super-admin/tenants/${id}/logo`,{method:'POST',body:fd})},
  uploadGroupLogo:(id:string,file:File)=>{const fd=new FormData();fd.append('file',file);return request<any>(`/group/${id}/logo`,{method:'POST',body:fd})},

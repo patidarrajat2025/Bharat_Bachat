@@ -90,7 +90,28 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_run_background_backfill(
         "tenant financial feeds", _backfill_tenants()
     ))
+
+    async def _push_reminder_scheduler():
+        # Daily IST scheduler. Delivery event keys make retries/multiple workers safe.
+        from zoneinfo import ZoneInfo
+        from .push_notifications import send_monthly_reminders
+        while True:
+            try:
+                from datetime import datetime
+                local_now = datetime.now(ZoneInfo("Asia/Kolkata"))
+                if local_now.day in (3, 8) and local_now.hour >= 9:
+                    await send_monthly_reminders(local_now)
+            except Exception:
+                logger.exception("Push reminder scheduler failed")
+            await asyncio.sleep(60)
+
+    push_scheduler_task = asyncio.create_task(_push_reminder_scheduler())
     yield
+    push_scheduler_task.cancel()
+    try:
+        await push_scheduler_task
+    except asyncio.CancelledError:
+        pass
     await close_db()
 
 app = FastAPI(title="Bharat Bachat API", version="1.0.0", lifespan=lifespan)
