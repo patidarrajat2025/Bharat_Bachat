@@ -19,8 +19,8 @@ class PushSettingsBody(BaseModel):
     day8_enabled: bool = True
     bc_payment_confirmation: bool = True
     loan_payment_confirmation: bool = True
-    day3: int = Field(default=3, ge=1, le=10)
-    day8: int = Field(default=8, ge=1, le=10)
+    day3: int = Field(default=3, ge=1, le=31)
+    day8: int = Field(default=8, ge=1, le=31)
     day3_time: str = Field(default="09:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     day8_time: str = Field(default="09:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
