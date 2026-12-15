@@ -21,6 +21,8 @@ class PushSettingsBody(BaseModel):
     loan_payment_confirmation: bool = True
     day3: int = Field(default=3, ge=1, le=10)
     day8: int = Field(default=8, ge=1, le=10)
+    day3_time: str = Field(default="09:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    day8_time: str = Field(default="09:00", pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
 @router.get("/public-key")
 async def get_public_key():
@@ -49,7 +51,7 @@ async def unsubscribe(body: SubscriptionBody, user=Depends(current_user)):
 @router.get("/settings")
 async def get_settings(user=Depends(require_roles("super_admin"))):
     row = await get_db().push_settings.find_one({"_id": "global"}) or {}
-    defaults = {"enabled": True, "bc_enabled": True, "loan_enabled": True, "day3_enabled": True, "day8_enabled": True, "bc_payment_confirmation": True, "loan_payment_confirmation": True, "day3": 3, "day8": 8}
+    defaults = {"enabled": True, "bc_enabled": True, "loan_enabled": True, "day3_enabled": True, "day8_enabled": True, "bc_payment_confirmation": True, "loan_payment_confirmation": True, "day3": 3, "day8": 8, "day3_time": "09:00", "day8_time": "09:00"}
     return {**defaults, **{k: row[k] for k in defaults if k in row}, "configured": is_configured()}
 
 @router.put("/settings")

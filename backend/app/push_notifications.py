@@ -38,13 +38,17 @@ def _send_one(subscription: dict, payload: dict):
     return "sent"
 
 
-async def send_member_push(member_id: str, tenant_id: str, title: str, body: str, event_key: str):
+async def send_member_push(member_id: str, tenant_id: str, title: str, body: str, event_key: str, notification_kind: str = "reminder"):
     """Best-effort, duplicate-safe push; never blocks or rolls back a payment."""
     if not is_configured():
         return
     db = get_db()
     config = await db.push_settings.find_one({"_id": "global"}) or {}
-    if not config.get("enabled", True) or (doc.get("type") == "contribution" and not config.get("bc_payment_confirmation", True)) or (doc.get("type") == "loan_repayment" and not config.get("loan_payment_confirmation", True)):
+    if not config.get("enabled", True):
+        return
+    if notification_kind == "bc_payment" and not config.get("bc_payment_confirmation", True):
+        return
+    if notification_kind == "loan_payment" and not config.get("loan_payment_confirmation", True):
         return
     member = await db.members.find_one({"_id": _oid(member_id), "tenant_id": tenant_id}, {"_id": 1})
     if not member:
@@ -106,14 +110,14 @@ async def notify_payment(doc: dict):
     title = "भुगतान सफलतापूर्वक जमा हुआ"
     body = (f"जय श्री सांवरिया सेठ जी की 🙏 बधाई हो {name} जी! आपके {group} की {month_text} माह की "
             f"{kind} ₹{amount:,.2f} सफलतापूर्वक जमा हो चुकी है। भुगतान दिनांक: {date_text}. धन्यवाद! 🙏")
-    await send_member_push(str(member["_id"]), str(doc.get("tenant_id")), title, body, f"payment:{doc['_id']}")
+    notification_kind = "bc_payment" if typ == "contribution" else "loan_payment"
+    await send_member_push(str(member["_id"]), str(doc.get("tenant_id")), title, body,
+                           f"payment:{doc['_id']}", notification_kind=notification_kind)
 
 
 async def send_monthly_reminders(now=None):
     """Send 3rd/8th reminders to members with a balance still unpaid."""
     now = now or datetime.now(IST)
-    if now.hour < 9:
-        return
     if not is_configured():
         return
     db = get_db()
@@ -123,11 +127,16 @@ async def send_monthly_reminders(now=None):
     day8 = int(settings.get("day8", 8) or 8)
     if now.day == day3:
         day_flag = "day3_enabled"
+        reminder_time = str(settings.get("day3_time", "09:00") or "09:00")
     elif now.day == day8:
         day_flag = "day8_enabled"
+        reminder_time = str(settings.get("day8_time", "09:00") or "09:00")
     else:
         return
     if not settings.get(day_flag, True): return
+    # Run at the configured IST time (or catch up after a brief service restart).
+    current_hhmm = now.strftime("%H:%M")
+    if current_hhmm < reminder_time: return
     month_key = now.strftime("%Y-%m")
     month_text = now.strftime("%B")
     tenants = await db.tenants.find({"active": {"$ne": False}}).to_list(1000)

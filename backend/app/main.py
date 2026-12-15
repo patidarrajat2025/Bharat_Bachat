@@ -99,8 +99,9 @@ async def lifespan(app: FastAPI):
             try:
                 from datetime import datetime
                 local_now = datetime.now(ZoneInfo("Asia/Kolkata"))
-                if local_now.day in (3, 8) and local_now.hour >= 9:
-                    await send_monthly_reminders(local_now)
+                # Check each minute; the push service applies the configured
+                # per-reminder IST time and idempotency key.
+                await send_monthly_reminders(local_now)
             except Exception:
                 logger.exception("Push reminder scheduler failed")
             await asyncio.sleep(60)
