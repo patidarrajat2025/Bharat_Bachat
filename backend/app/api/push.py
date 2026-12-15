@@ -72,15 +72,15 @@ async def update_settings(body: PushSettingsBody, user=Depends(require_roles("su
 
 @router.get("/logs")
 async def get_push_logs(limit: int = 50, user=Depends(require_roles("super_admin"))):
-    """Recent scheduler and recipient delivery outcomes for Super Admin."""
+    """Latest delivery outcome per member and notification family for Super Admin."""
     limit = max(1, min(int(limit), 200))
     cursor = get_db().push_delivery_logs.find({}, {"_id": 0, "event_key": 1, "member_id": 1, "tenant_id": 1,
-        "title": 1, "status": 1, "reason": 1, "sent_count": 1, "failed_count": 1,
-        "eligible_count": 1, "scheduled_date": 1, "scheduled_time": 1, "notification_kind": 1,
-        "created_at": 1, "completed_at": 1, "last_error": 1, "test": 1, "body": 1, "actual_remaining": 1, "simulated_amount": 1}).sort("created_at", -1).limit(limit)
+        "status": 1, "reason": 1, "sent_count": 1, "failed_count": 1,
+        "notification_kind": 1,
+        "created_at": 1, "updated_at": 1, "completed_at": 1, "last_error": 1, "test": 1, "actual_remaining": 1, "simulated_amount": 1}).sort("updated_at", -1).limit(limit)
     rows = await cursor.to_list(limit)
     for row in rows:
-        for key in ("created_at", "completed_at"):
+        for key in ("created_at", "updated_at", "completed_at"):
             if isinstance(row.get(key), datetime):
                 row[key] = row[key].isoformat()
     return {"items": rows}
@@ -139,8 +139,8 @@ async def test_bc_kist_push(body: BCKistTestBody, user=Depends(require_roles("su
     if simulated:
         body_text = "[TEST ONLY — यह वास्तविक बकाया नहीं है] " + body_text
     event_key = f"test:bc:{body.member_id}:{uuid4().hex}"
-    result = await send_member_push(body.member_id, body.tenant_id, "[TEST] BC नियमित किस्त रिमाइंडर", body_text, event_key, notification_kind="reminder")
-    await db.push_delivery_logs.update_one({"event_key": event_key}, {"$set": {
+    result = await send_member_push(body.member_id, body.tenant_id, "[TEST] BC नियमित किस्त रिमाइंडर", body_text, event_key, notification_kind="reminder", log_slot="bc_kist")
+    await db.push_delivery_logs.update_one({"member_id": body.member_id, "tenant_id": body.tenant_id, "notification_slot": "bc_kist"}, {"$set": {
         "test": True, "actual_remaining": actual_remaining, "simulated_amount": simulated,
         "recipient_user_id": subscription.get("user_id"), "triggered_by": str(user["_id"])
     }})

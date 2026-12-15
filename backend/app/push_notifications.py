@@ -38,51 +38,63 @@ def _send_one(subscription: dict, payload: dict):
     return "sent"
 
 
-async def _record_push_log(db, event_key: str, **fields):
-    """Persist delivery outcomes, including skips, without duplicating events."""
+def _push_log_slot(notification_kind: str, log_slot: str | None = None) -> str:
+    """Keep one latest log per member notification family (BC or Loan)."""
+    if log_slot in {"bc_kist", "loan_emi"}:
+        return log_slot
+    if notification_kind in {"bc_payment", "bc_kist"}:
+        return "bc_kist"
+    if notification_kind in {"loan_payment", "loan_emi"}:
+        return "loan_emi"
+    return "other"
+
+
+async def _record_push_log(db, log_filter: dict, event_key: str, **fields):
+    """Upsert the latest outcome into the member's single notification-family row."""
     now = datetime.now(timezone.utc)
+    fields.pop("title", None)
+    fields.pop("body", None)
     try:
         await db.push_delivery_logs.update_one(
-            {"event_key": event_key},
-            {"$set": {**fields, "updated_at": now}, "$setOnInsert": {"event_key": event_key, "created_at": now}},
+            log_filter,
+            {"$set": {**fields, "event_key": event_key, "updated_at": now},
+             "$unset": {"test": "", "actual_remaining": "", "simulated_amount": "", "recipient_user_id": "", "triggered_by": "", "title": "", "body": ""},
+             "$setOnInsert": {"created_at": now}},
             upsert=True,
         )
     except Exception:
         logger.exception("Unable to persist push log event=%s", event_key)
 
 
-async def send_member_push(member_id: str, tenant_id: str, title: str, body: str, event_key: str, notification_kind: str = "reminder"):
-    """Best-effort, duplicate-safe push; every skip/failure is observable."""
+async def send_member_push(member_id: str, tenant_id: str, title: str, body: str, event_key: str,
+                           notification_kind: str = "reminder", log_slot: str | None = None):
+    """Best-effort push; stores only the latest status per member and BC/Loan family."""
     db = get_db()
-    base = {"member_id": member_id, "tenant_id": tenant_id, "title": title, "body": body,
-            "notification_kind": notification_kind}
+    slot = _push_log_slot(notification_kind, log_slot)
+    log_filter = {"member_id": member_id, "tenant_id": tenant_id, "notification_slot": slot}
+    base = {"member_id": member_id, "tenant_id": tenant_id,
+            "notification_kind": notification_kind, "notification_slot": slot}
+    existing = await db.push_delivery_logs.find_one(log_filter, {"event_key": 1, "status": 1})
+    if existing and existing.get("event_key") == event_key and existing.get("status") not in {"pending", None}:
+        return "duplicate"
     if not is_configured():
-        await _record_push_log(db, event_key, **base, status="not_configured", reason="VAPID keys are not configured")
+        await _record_push_log(db, log_filter, event_key, **base, status="not_configured", reason="VAPID keys are not configured")
         return "not_configured"
     config = await db.push_settings.find_one({"_id": "global"}) or {}
     if not config.get("enabled", True):
-        await _record_push_log(db, event_key, **base, status="disabled", reason="Push notifications are disabled globally")
+        await _record_push_log(db, log_filter, event_key, **base, status="disabled", reason="Push notifications are disabled globally")
         return "disabled"
     if notification_kind == "bc_payment" and not config.get("bc_payment_confirmation", True):
-        await _record_push_log(db, event_key, **base, status="disabled", reason="BC payment confirmations are disabled")
+        await _record_push_log(db, log_filter, event_key, **base, status="disabled", reason="BC payment confirmations are disabled")
         return "disabled"
     if notification_kind == "loan_payment" and not config.get("loan_payment_confirmation", True):
-        await _record_push_log(db, event_key, **base, status="disabled", reason="Loan payment confirmations are disabled")
+        await _record_push_log(db, log_filter, event_key, **base, status="disabled", reason="Loan payment confirmations are disabled")
         return "disabled"
     member = await db.members.find_one({"_id": _oid(member_id), "tenant_id": tenant_id}, {"_id": 1})
     if not member:
-        await _record_push_log(db, event_key, **base, status="member_not_found", reason="Member record did not match member_id and tenant_id")
+        await _record_push_log(db, log_filter, event_key, **base, status="member_not_found", reason="Member record did not match member_id and tenant_id")
         return "member_not_found"
-    # Insert once: a duplicate event key means this reminder was already processed.
-    now = datetime.now(timezone.utc)
-    try:
-        await db.push_delivery_logs.insert_one({"event_key": event_key, **base, "status": "pending", "created_at": now})
-    except Exception:
-        existing = await db.push_delivery_logs.find_one({"event_key": event_key}, {"status": 1})
-        if existing:
-            return "duplicate"
-        logger.exception("Could not create push delivery log event=%s", event_key)
-        return "log_error"
+    await _record_push_log(db, log_filter, event_key, **base, status="pending", reason=None)
     sent = 0
     failed = 0
     async for row in db.push_subscriptions.find({"member_id": member_id, "tenant_id": tenant_id, "active": True}):
@@ -95,11 +107,11 @@ async def send_member_push(member_id: str, tenant_id: str, title: str, body: str
         except Exception as exc:
             failed += 1
             logger.exception("Push delivery failed for member=%s", member_id)
-            await _record_push_log(db, event_key, last_error=type(exc).__name__)
+            await _record_push_log(db, log_filter, event_key, last_error=type(exc).__name__)
     status = "sent" if sent else ("failed" if failed else "no_active_subscription")
     reason = None if sent else ("All subscription delivery attempts failed" if failed else "No active subscription matched member_id, tenant_id and active=true")
-    await _record_push_log(db, event_key, status=status, sent_count=sent, failed_count=failed, reason=reason,
-                           completed_at=datetime.now(timezone.utc))
+    await _record_push_log(db, log_filter, event_key, **base, status=status, sent_count=sent, failed_count=failed,
+                           reason=reason, completed_at=datetime.now(timezone.utc))
     return status
 
 
@@ -142,7 +154,8 @@ async def notify_payment(doc: dict):
             f"{kind} ₹{amount:,.2f} सफलतापूर्वक जमा हो चुकी है। भुगतान दिनांक: {date_text}. धन्यवाद! 🙏")
     notification_kind = "bc_payment" if typ == "contribution" else "loan_payment"
     await send_member_push(str(member["_id"]), str(doc.get("tenant_id")), title, body,
-                           f"payment:{doc['_id']}", notification_kind=notification_kind)
+                           f"payment:{doc['_id']}", notification_kind=notification_kind,
+                           log_slot="bc_kist" if typ == "contribution" else "loan_emi")
 
 
 async def send_monthly_reminders(now=None):
@@ -170,12 +183,11 @@ async def send_monthly_reminders(now=None):
     run_key = f"scheduler:{now.strftime('%Y-%m-%d')}:{day_flag}"
     # Unique run marker prevents the minute scheduler from overwriting the first run.
     try:
-        await db.push_delivery_logs.insert_one({"event_key": run_key, "status": "running", "title": "Scheduled reminder run",
-            "body": f"Configured trigger: day {now.day} at {reminder_time} IST", "notification_kind": "scheduler",
+        await db.push_scheduler_runs.insert_one({"event_key": run_key, "status": "running", "notification_kind": "scheduler",
             "scheduled_date": now.strftime("%Y-%m-%d"), "scheduled_time": reminder_time,
             "created_at": datetime.now(timezone.utc)})
     except Exception:
-        prior = await db.push_delivery_logs.find_one({"event_key": run_key})
+        prior = await db.push_scheduler_runs.find_one({"event_key": run_key})
         if prior:
             return
         logger.exception("Could not create push scheduler run log")
@@ -207,7 +219,7 @@ async def send_monthly_reminders(now=None):
                 body = (f"जय श्री सांवरिया सेठ जी की 🙏 नमस्ते {name} जी, आपके {tenant.get('name', 'BC Fund Group')} की "
                         f"{month_text} माह की नियमित BC किस्त ₹{remaining:,.2f} अभी जमा होना बाकी है। कृपया 10 तारीख से पहले किस्त जमा कर दें, ताकि विलंब शुल्क (Penalty) से बचा जा सके। धन्यवाद! 🙏")
                 eligible_count += 1
-                await send_member_push(mid, tid, "BC नियमित किस्त रिमाइंडर", body, f"reminder:bc:{tid}:{mid}:{month_key}:{now.day}")
+                await send_member_push(mid, tid, "BC नियमित किस्त रिमाइंडर", body, f"reminder:bc:{tid}:{mid}:{month_key}:{now.day}", log_slot="bc_kist")
         if settings.get("loan_enabled", True):
             loans = await db.loans.find({"tenant_id": tid, "status": "active"}).to_list(10000)
             for loan in loans:
@@ -246,9 +258,11 @@ async def send_monthly_reminders(now=None):
                 body = (f"जय श्री सांवरिया सेठ जी की 🙏 नमस्ते {name} जी, आपके {tenant.get('name', 'BC Fund Group')} की "
                         f"{month_text} माह की Loan EMI ₹{remaining:,.2f} अभी जमा होना बाकी है। कृपया 10 तारीख से पहले EMI जमा कर दें, ताकि विलंब शुल्क (Penalty) से बचा जा सके। धन्यवाद! 🙏")
                 eligible_count += 1
-                await send_member_push(mid, tid, "Loan EMI रिमाइंडर", body, f"reminder:loan:{tid}:{loan['_id']}:{month_key}:{now.day}")
+                await send_member_push(mid, tid, "Loan EMI रिमाइंडर", body, f"reminder:loan:{tid}:{mid}:{month_key}:{now.day}", log_slot="loan_emi")
 
-    await _record_push_log(db, run_key, status="completed" if eligible_count else "no_eligible_members",
-                           eligible_count=eligible_count,
-                           reason="Reminder scan completed; see recipient rows for individual delivery results" if eligible_count else "Scheduler ran at the configured IST time, but no member had an eligible unpaid BC Kist or Loan EMI",
-                           completed_at=datetime.now(timezone.utc))
+    await db.push_scheduler_runs.update_one({"event_key": run_key}, {"$set": {
+        "status": "completed" if eligible_count else "no_eligible_members",
+        "eligible_count": eligible_count,
+        "reason": "Reminder scan completed; see recipient rows for individual delivery results" if eligible_count else "Scheduler ran at the configured IST time, but no member had an eligible unpaid BC Kist or Loan EMI",
+        "completed_at": datetime.now(timezone.utc), "updated_at": datetime.now(timezone.utc)
+    }})

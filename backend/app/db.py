@@ -1,5 +1,6 @@
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 import os
+from datetime import datetime, timezone
 from bson import ObjectId
 from pymongo import UpdateOne
 from .core.config import settings
@@ -130,12 +131,60 @@ async def create_indexes():
     await d.audit_logs.create_index([("tenant_id", 1), ("created_at", -1)])
     await d.audit_logs.create_index([("tenant_id", 1), ("event_key", 1)], unique=True, partialFilterExpression={"event_key": {"$type": "string"}}, name="tenant_audit_event_unique")
 
+    # One-time push log compaction: retain only the newest BC and Loan row per
+    # member and remove message content from all historical log documents.
+    migration_done = await d.system_migrations.find_one({"_id": "push_log_compact_v1"})
+    if not migration_done:
+        try:
+            indexes = await d.push_delivery_logs.index_information()
+            if "push_event_unique" in indexes:
+                await d.push_delivery_logs.drop_index("push_event_unique")
+        except Exception:
+            pass
+        await d.push_delivery_logs.update_many({}, {"$unset": {"title": "", "body": ""}})
+        legacy_rows = await d.push_delivery_logs.find({}, {"_id": 1, "tenant_id": 1, "member_id": 1,
+            "notification_kind": 1, "notification_slot": 1, "event_key": 1, "created_at": 1, "updated_at": 1,
+            "completed_at": 1}).sort([("updated_at", -1), ("created_at", -1)]).to_list(100000)
+        newest_by_slot = {}
+        remove_ids = []
+        for row in legacy_rows:
+            event_key = str(row.get("event_key") or "")
+            kind = str(row.get("notification_kind") or "")
+            if event_key.startswith("scheduler:") or kind == "scheduler":
+                remove_ids.append(row["_id"])
+                continue
+            slot = row.get("notification_slot")
+            if slot not in {"bc_kist", "loan_emi"}:
+                if kind in {"bc_payment", "bc_kist"} or event_key.startswith(("reminder:bc:", "test:bc:")):
+                    slot = "bc_kist"
+                elif kind in {"loan_payment", "loan_emi"} or event_key.startswith("reminder:loan:"):
+                    slot = "loan_emi"
+                else:
+                    remove_ids.append(row["_id"])
+                    continue
+            if not row.get("tenant_id") or not row.get("member_id"):
+                remove_ids.append(row["_id"])
+                continue
+            key = (str(row["tenant_id"]), str(row["member_id"]), slot)
+            if key in newest_by_slot:
+                remove_ids.append(row["_id"])
+            else:
+                newest_by_slot[key] = row["_id"]
+                await d.push_delivery_logs.update_one({"_id": row["_id"]}, {"$set": {"notification_slot": slot},
+                    "$unset": {"title": "", "body": ""}})
+        if remove_ids:
+            await d.push_delivery_logs.delete_many({"_id": {"$in": remove_ids}})
+        await d.system_migrations.insert_one({"_id": "push_log_compact_v1", "completed_at": datetime.now(timezone.utc)})
+
     # Notification list / source de-duplication.
     await d.notifications.create_index([("tenant_id", 1), ("recipient_role", 1), ("recipient_member_id", 1), ("dismissed", 1), ("created_at", -1)])
     await d.notifications.create_index([("tenant_id", 1), ("source_key", 1)], unique=True, sparse=True)
     await d.push_subscriptions.create_index("endpoint", unique=True, name="push_endpoint_unique")
     await d.push_subscriptions.create_index([("member_id", 1), ("tenant_id", 1), ("active", 1)])
-    await d.push_delivery_logs.create_index("event_key", unique=True, name="push_event_unique")
+    await d.push_delivery_logs.create_index([("tenant_id", 1), ("member_id", 1), ("notification_slot", 1)],
+        unique=True, partialFilterExpression={"notification_slot": {"$exists": True}},
+        name="push_member_notification_slot_unique")
+    await d.push_scheduler_runs.create_index("event_key", unique=True, name="push_scheduler_event_unique")
 
     # Recover pending journals and safely migrate legacy source rows that have no
     # journal marker. Unknown positive/negative transaction types go to suspense,
