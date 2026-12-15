@@ -7,6 +7,7 @@ from .db import connect_db, close_db, get_db, backfill_financial_feed
 from .services import backfill_legacy_expense_allocations
 from .core.config import settings
 from .core.security import hash_password
+from .core.timezone import ISTJSONResponse
 from .api.v1.router import api_router
 
 logger = logging.getLogger(__name__)
@@ -115,7 +116,7 @@ async def lifespan(app: FastAPI):
         pass
     await close_db()
 
-app = FastAPI(title="Bharat Bachat API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Bharat Bachat API", version="1.0.0", lifespan=lifespan, default_response_class=ISTJSONResponse)
 
 # Lightweight per-process authentication throttle. This is intentionally conservative
 # and complements (rather than replaces) an edge/WAF rate limit in production.

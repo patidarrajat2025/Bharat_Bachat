@@ -130,6 +130,7 @@ export const api={
  pushPublicKey:()=>request<{public_key:string;configured:boolean}>('/push/public-key'),
  savePushSubscription:(subscription:any)=>request<any>('/push/subscribe',{method:'POST',body:JSON.stringify({subscription})}),
  pushSettings:()=>request<any>('/push/settings'),
+ pushLogs:()=>request<{items:any[]}>('/push/logs'),
  savePushSettings:(body:any)=>request<any>('/push/settings',{method:'PUT',body:JSON.stringify(body)}),
  createTenant:(body:any)=>request<any>('/super-admin/tenants',{method:'POST',body:JSON.stringify(body)}),
  uploadTenantLogo:(id:string,file:File)=>{const fd=new FormData();fd.append('file',file);return request<any>(`/super-admin/tenants/${id}/logo`,{method:'POST',body:fd})},

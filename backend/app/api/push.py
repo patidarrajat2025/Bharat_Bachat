@@ -61,3 +61,19 @@ async def update_settings(body: PushSettingsBody, user=Depends(require_roles("su
     values = body.model_dump(); values.update({"updated_at": datetime.now(timezone.utc), "updated_by": str(user["_id"])})
     await get_db().push_settings.update_one({"_id": "global"}, {"$set": values}, upsert=True)
     return {"ok": True, **body.model_dump()}
+
+
+@router.get("/logs")
+async def get_push_logs(limit: int = 50, user=Depends(require_roles("super_admin"))):
+    """Recent scheduler and recipient delivery outcomes for Super Admin."""
+    limit = max(1, min(int(limit), 200))
+    cursor = get_db().push_delivery_logs.find({}, {"_id": 0, "event_key": 1, "member_id": 1, "tenant_id": 1,
+        "title": 1, "status": 1, "reason": 1, "sent_count": 1, "failed_count": 1,
+        "eligible_count": 1, "scheduled_date": 1, "scheduled_time": 1, "notification_kind": 1,
+        "created_at": 1, "completed_at": 1, "last_error": 1}).sort("created_at", -1).limit(limit)
+    rows = await cursor.to_list(limit)
+    for row in rows:
+        for key in ("created_at", "completed_at"):
+            if isinstance(row.get(key), datetime):
+                row[key] = row[key].isoformat()
+    return {"items": rows}

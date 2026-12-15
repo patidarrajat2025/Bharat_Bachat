@@ -16,6 +16,7 @@ from ..accounting_engine import monthly_overdue_penalty_minor, to_minor, from_mi
 from ..journal import build_journal, build_expense_journal, reverse_journal
 from ..audit import audit
 from ..core.config import settings
+from ..core.timezone import today_ist
 from ..core.cloudinary import upload_bytes, delete_asset
 from ..core.security import hash_password, normalize_phone
 from ..share_service import ensure_member_shares
@@ -1133,7 +1134,7 @@ async def insert_tx(tenant_id,member_id,typ,amount,account,user,**extra):
 @router.post("/{tenant_id}/contributions")
 async def contribution(tenant_id:str,body:ContributionCreate,user=Depends(admin_user)):
     await tenant_guard(user,tenant_id); m=await get_member(get_db(),tenant_id,body.member_id); share=await ensure_share(m,body.share_no)
-    dt=datetime.combine(body.date or date.today(),datetime.min.time(),tzinfo=timezone.utc)
+    dt=datetime.combine(body.date or today_ist(),datetime.min.time(),tzinfo=timezone.utc)
     return {"id":await insert_tx(tenant_id,body.member_id,"contribution",body.amount,body.account,user,share_id=str(share["_id"]),share_no=body.share_no,payment_category="manual_contribution",date=dt,note=body.note,idempotency_key=body.idempotency_key)}
 
 @router.get("/{tenant_id}/monthly-kist-summary")
@@ -1335,7 +1336,7 @@ async def monthly_kist_bulk(tenant_id: str, body: BulkMonthlyKistCreate, user=De
     )
     expected_minor = to_minor(tenant.get("kist_per_share", 500))
     expected = float(from_minor(expected_minor))
-    dt = datetime.combine(body.date or date.today(), datetime.min.time(), tzinfo=timezone.utc)
+    dt = datetime.combine(body.date or today_ist(), datetime.min.time(), tzinfo=timezone.utc)
 
     entries = [entry for entry in body.entries if entry.allocations]
     if not entries:
@@ -1725,7 +1726,7 @@ async def monthly_kist(tenant_id:str,body:MonthlyKistCreate,user=Depends(admin_u
         raise HTTPException(400, "Period must be a valid month in YYYY-MM format")
     shares=await ensure_member_shares(member); share_map={str(x["_id"]):x for x in shares}
     if len({a.share_id for a in body.allocations})!=len(body.allocations): raise HTTPException(400,"Duplicate share selected")
-    dt=datetime.combine(body.date or date.today(),datetime.min.time(),tzinfo=timezone.utc)
+    dt=datetime.combine(body.date or today_ist(),datetime.min.time(),tzinfo=timezone.utc)
     # Preflight every status-bearing allocation before the first financial write.
     # This prevents a later mismatch from leaving earlier shares posted.
     preflight_period_start = datetime(period_year, period_month, 1, tzinfo=timezone.utc)
@@ -1814,7 +1815,7 @@ async def monthly_kist(tenant_id:str,body:MonthlyKistCreate,user=Depends(admin_u
 async def money_in(tenant_id:str,body:MoneyInCreate,user=Depends(admin_user)):
     await tenant_guard(user,tenant_id)
     if body.member_id: await get_member(get_db(),tenant_id,body.member_id)
-    dt=datetime.combine(body.date or date.today(),datetime.min.time(),tzinfo=timezone.utc)
+    dt=datetime.combine(body.date or today_ist(),datetime.min.time(),tzinfo=timezone.utc)
     if not body.note.strip(): raise HTTPException(400,"Note / Reason is required for manual interest or penalty entries")
     is_penalty=body.type=="penalty"
     payment_category="other" if is_penalty else "other_interest"
@@ -2626,7 +2627,7 @@ async def create_loan(tenant_id:str,body:LoanCreate,user=Depends(admin_user)):
         if available-principal_amount<reserve-0.01: raise HTTPException(400,"Insufficient Group Funds")
         rate=body.interest_rate if body.interest_rate is not None else float(tenant.get("loan_interest_rate_per_month",2) or 0)
         expected_interest_minor=simple_interest_minor(principal_minor,rate,body.months); interest=float(from_minor(expected_interest_minor))
-        start_dt=datetime.combine(body.date or date.today(),datetime.min.time(),tzinfo=timezone.utc)
+        start_dt=datetime.combine(body.date or today_ist(),datetime.min.time(),tzinfo=timezone.utc)
         configured_penalty=tenant.get("loan_per_day_penalty")
         configured_penalty=float(1.0 if configured_penalty is None else configured_penalty)
         if configured_penalty < 0: raise HTTPException(400,"Loan per-day penalty cannot be negative")
@@ -2909,7 +2910,7 @@ async def loan_payment(tenant_id:str,body:LoanPayment,user=Depends(admin_user)):
         loan=await db.loans.find_one({"_id":parse_oid(body.loan_id),"tenant_id":tenant_id})
         if not loan: raise HTTPException(404,"Loan not found")
         if loan.get("status")!="active": raise HTTPException(400,"Loan is already closed")
-        tenant=await group_settings(tenant_id); dt=datetime.combine(body.date or date.today(),datetime.min.time(),tzinfo=timezone.utc)
+        tenant=await group_settings(tenant_id); dt=datetime.combine(body.date or today_ist(),datetime.min.time(),tzinfo=timezone.utc)
         principal_minor=int(loan["principal_minor"]) if loan.get("principal_minor") is not None else to_minor(loan.get("principal",0) or 0)
         principal_paid_minor=int(loan["principal_paid_minor"]) if loan.get("principal_paid_minor") is not None else to_minor(loan.get("principal_paid",0) or 0)
         outstanding_principal_minor=max(0,principal_minor-principal_paid_minor)
@@ -3248,7 +3249,7 @@ async def _finalize_expense_side_effects(expense_doc: dict, user: dict):
 
 @router.post("/{tenant_id}/expenses")
 async def expense(tenant_id:str,body:ExpenseCreate,user=Depends(admin_user)):
-    await tenant_guard(user,tenant_id); db=get_db(); now=datetime.now(timezone.utc); dt=datetime.combine(body.date or date.today(),datetime.min.time(),tzinfo=timezone.utc)
+    await tenant_guard(user,tenant_id); db=get_db(); now=datetime.now(timezone.utc); dt=datetime.combine(body.date or today_ist(),datetime.min.time(),tzinfo=timezone.utc)
     if body.idempotency_key:
         existing=await db.expenses.find_one({"tenant_id":tenant_id,"idempotency_key":body.idempotency_key})
         if existing:
