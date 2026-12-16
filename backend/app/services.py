@@ -75,31 +75,47 @@ async def profit_report(tenant_id: str, start: datetime | None = None, end: date
     entries = []
     monthly = {}
 
-    async for tx in db.transactions.find(tx_query, projection).sort([("date", -1), ("created_at", -1), ("_id", -1)]):
-        parts = profit_components(tx)
-        amount = int(parts["income_total"])
-        for key in component_keys: components[key] += int(parts[key])
-        income_minor += amount
-        if amount:
-            if entry_offset <= income_count < entry_offset + max(0, entry_limit):
-                entries.append({**tx, "profit_components_minor": parts, "profit_amount_minor": amount})
-            income_count += 1
-        dt = tx.get("date") or tx.get("created_at")
-        if isinstance(dt, datetime):
-            month_key = dt.strftime("%Y-%m")
-            bucket = monthly.setdefault(month_key, {"income_minor":0,"expenses_minor":0, **{key:0 for key in component_keys}})
-            bucket["income_minor"] += amount
-            for key in component_keys: bucket[key] += int(parts[key])
+    async def collect_transactions():
+        nonlocal income_minor, income_count
+        cursor = db.transactions.find(tx_query, projection)
+        # Summary/analytics reads do not return transaction rows. Avoid an
+        # unnecessary tenant-wide sort for those calls; retain deterministic
+        # ordering only for paginated profit-entry responses.
+        if entry_limit > 0:
+            cursor = cursor.sort([("date", -1), ("created_at", -1), ("_id", -1)])
+        async for tx in cursor:
+            parts = profit_components(tx)
+            amount = int(parts["income_total"])
+            for key in component_keys:
+                components[key] += int(parts[key])
+            income_minor += amount
+            if amount:
+                if entry_offset <= income_count < entry_offset + max(0, entry_limit):
+                    entries.append({**tx, "profit_components_minor": parts, "profit_amount_minor": amount})
+                income_count += 1
+            dt = tx.get("date") or tx.get("created_at")
+            if isinstance(dt, datetime):
+                month_key = dt.strftime("%Y-%m")
+                bucket = monthly.setdefault(month_key, {"income_minor":0,"expenses_minor":0, **{key:0 for key in component_keys}})
+                bucket["income_minor"] += amount
+                for key in component_keys:
+                    bucket[key] += int(parts[key])
 
-    async for expense in db.expenses.find(exp_query, {"amount":1,"amount_minor":1,"date":1,"created_at":1}):
-        amount = expense.get("amount_minor")
-        amount = abs(int(amount)) if amount is not None else abs(to_minor(expense.get("amount", 0) or 0))
-        expense_minor += amount
-        dt = expense.get("date") or expense.get("created_at")
-        if isinstance(dt, datetime):
-            month_key = dt.strftime("%Y-%m")
-            bucket = monthly.setdefault(month_key, {"income_minor":0,"expenses_minor":0, **{key:0 for key in component_keys}})
-            bucket["expenses_minor"] += amount
+    async def collect_expenses():
+        nonlocal expense_minor
+        async for expense in db.expenses.find(exp_query, {"amount":1,"amount_minor":1,"date":1,"created_at":1}):
+            amount = expense.get("amount_minor")
+            amount = abs(int(amount)) if amount is not None else abs(to_minor(expense.get("amount", 0) or 0))
+            expense_minor += amount
+            dt = expense.get("date") or expense.get("created_at")
+            if isinstance(dt, datetime):
+                month_key = dt.strftime("%Y-%m")
+                bucket = monthly.setdefault(month_key, {"income_minor":0,"expenses_minor":0, **{key:0 for key in component_keys}})
+                bucket["expenses_minor"] += amount
+
+    # These independent source collections can be read concurrently. This
+    # reduces wall-clock latency without changing the canonical paise classifier.
+    await asyncio.gather(collect_transactions(), collect_expenses())
 
     for bucket in monthly.values():
         bucket["profit_minor"] = bucket["income_minor"] - bucket["expenses_minor"]

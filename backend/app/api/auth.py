@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File
+from starlette.concurrency import run_in_threadpool
 from ..db import get_db
 from ..models import LoginRequest, ChangePassword
 from ..core.security import verify_password, create_access_token, hash_password, normalize_phone, phone_lookup_candidates, phone_legacy_regex
@@ -75,7 +76,7 @@ async def login(body: LoginRequest):
         password_hash = user.get("password_hash") or user.get("passwordHash") or user.get("hashed_password")
         if isinstance(password_hash, str) and password_hash:
             try:
-                valid_password = verify_password(body.password, password_hash)
+                valid_password = await run_in_threadpool(verify_password, body.password, password_hash)
             except Exception:
                 valid_password = False
 
@@ -85,14 +86,14 @@ async def login(body: LoginRequest):
         # otherwise support the old plaintext development records once.
         if legacy_password.startswith(("$2a$", "$2b$", "$2y$")):
             try:
-                valid_password = verify_password(body.password, legacy_password)
+                valid_password = await run_in_threadpool(verify_password, body.password, legacy_password)
             except Exception:
                 valid_password = False
         else:
             valid_password = body.password == legacy_password
 
         if valid_password:
-            password_hash = hash_password(body.password)
+            password_hash = await run_in_threadpool(hash_password, body.password)
             await db.users.update_one(
                 {"_id": user["_id"]},
                 {"$set": {"password_hash": password_hash, "phone": canonical_phone},
@@ -125,7 +126,7 @@ async def me(user=Depends(current_user)):
 
 @router.post("/change-password")
 async def change_password(body: ChangePassword, user=Depends(current_user_raw)):
-    if not verify_password(body.current_password, user["password_hash"]):
+    if not await run_in_threadpool(verify_password, body.current_password, user["password_hash"]):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
     if body.current_password == body.new_password:
         raise HTTPException(status_code=400, detail="New password must be different")
@@ -133,7 +134,7 @@ async def change_password(body: ChangePassword, user=Depends(current_user_raw)):
     await get_db().users.update_one(
         {"_id": user["_id"]},
         {"$set": {
-            "password_hash": hash_password(body.new_password),
+            "password_hash": await run_in_threadpool(hash_password, body.new_password),
             "must_change_password": False,
             "password_changed_at": now,
         }}
