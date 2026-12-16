@@ -52,6 +52,9 @@ async def _normalize_legacy_transaction_feed_keys(tenant_id: str):
     Source transactions and accounting history are never modified by this repair.
     """
     db = get_db()
+    migration_id = f"financial_feed_tx_keys_v1:{tenant_id}"
+    if await db.system_migrations.find_one({"_id": migration_id}, {"_id": 1}):
+        return
     cursor = db.financial_feed.find(
         {"tenant_id": tenant_id, "source_type": "transaction", "source_key": {"$regex": r"^transaction:"}},
         {"_id": 1, "source_id": 1, "source_key": 1},
@@ -79,6 +82,11 @@ async def _normalize_legacy_transaction_feed_keys(tenant_id: str):
                 if not raced:
                     raise
                 await db.financial_feed.delete_one({"_id": row["_id"], "tenant_id": tenant_id})
+    await db.system_migrations.update_one(
+        {"_id": migration_id},
+        {"$setOnInsert": {"completed_at": datetime.now(timezone.utc)}},
+        upsert=True,
+    )
 
 
 async def ensure_financial_feed_ready(tenant_id: str):
@@ -96,11 +104,6 @@ async def ensure_financial_feed_ready(tenant_id: str):
     # Normalize already-materialized legacy rows whose account was missing,
     # null or blank. Otherwise an account=cash query misses records even when
     # account-wise totals appear to match during reconciliation.
-    await db.financial_feed.update_many(
-        {"tenant_id":tenant_id,"$or":[{"account":None},{"account":""}]},
-        {"$set":{"account":"cash"}},
-    )
-
     async def needs_repair():
         amount_expr={"$divide": [_mongo_amount_minor_expr(), 100]}
         account_expr={"$cond":[{"$in":[{"$ifNull":["$account",""]},[""]] },"cash","$account"]}
@@ -469,12 +472,23 @@ async def members(tenant_id:str,user=Depends(current_user),page:int|None=None,pa
     if user["role"]=="member": metric_q["_id"]=parse_oid(user.get("member_id"))
     share_match={"tenant_id":tenant_id,"status":"active"}
     if user["role"]=="member": share_match["member_id"]=str(user.get("member_id"))
-    total, active, inactive, share_count = await asyncio.gather(
-        db.members.count_documents(metric_q),
-        db.members.count_documents({**metric_q,"active":{"$ne":False}}),
-        db.members.count_documents({**metric_q,"active":False}),
+    member_metrics_task = db.members.aggregate([
+        {"$match": metric_q},
+        {"$group": {
+            "_id": None,
+            "total": {"$sum": 1},
+            "active": {"$sum": {"$cond": [{"$ne": ["$active", False]}, 1, 0]}},
+            "inactive": {"$sum": {"$cond": [{"$eq": ["$active", False]}, 1, 0]}},
+        }},
+    ]).to_list(1)
+    member_metrics_rows, share_count = await asyncio.gather(
+        member_metrics_task,
         db.shares.count_documents(share_match),
     )
+    member_metrics = member_metrics_rows[0] if member_metrics_rows else {}
+    total = int(member_metrics.get("total", 0) or 0)
+    active = int(member_metrics.get("active", 0) or 0)
+    inactive = int(member_metrics.get("inactive", 0) or 0)
     return {"items":out,"page":page,"page_size":page_size,"total":total,"active_count":active,"inactive_count":inactive,"total_shares":share_count,"has_more":page*page_size<total}
 
 @router.post("/{tenant_id}/members-with-documents")
@@ -2705,14 +2719,23 @@ async def loans(tenant_id:str,member_id:str|None=None,user=Depends(current_user)
     items=[]
     for x in rows:
         item=serialize(x); item["member_name"]=names.get(str(x.get("member_id")),"Member"); items.append(item)
-    total=await db.loans.count_documents(q); active_q={**q,"status":"active"}; active_count=await db.loans.count_documents(active_q)
-    totals=await db.loans.aggregate([{"$match":q},{"$group":{"_id":None,
-        "principal":{"$sum":{"$convert":{"input":{"$ifNull":["$principal",0]},"to":"double","onError":0,"onNull":0}}},
-        "outstanding":{"$sum":{"$subtract":[{"$convert":{"input":{"$ifNull":["$principal",0]},"to":"double","onError":0,"onNull":0}},{"$convert":{"input":{"$ifNull":["$principal_paid",0]},"to":"double","onError":0,"onNull":0}}]}},
-        "interest":{"$sum":{"$convert":{"input":{"$ifNull":["$expected_interest","$interest_accrued"]},"to":"double","onError":0,"onNull":0}}},
-        "interest_collected":{"$sum":{"$convert":{"input":{"$ifNull":["$interest_paid",{"$ifNull":["$loan_interest_collected",0]}]},"to":"double","onError":0,"onNull":0}}}
+    metrics_rows = await db.loans.aggregate([{"$match": q}, {"$facet": {
+        "counts": [{"$count": "total"}],
+        "active": [{"$match": {"status": "active"}}, {"$count": "count"}],
+        "totals": [{"$group": {"_id": None,
+            "principal": {"$sum": {"$convert": {"input": {"$ifNull": ["$principal", 0]}, "to": "double", "onError": 0, "onNull": 0}}},
+            "outstanding": {"$sum": {"$subtract": [{"$convert": {"input": {"$ifNull": ["$principal", 0]}, "to": "double", "onError": 0, "onNull": 0}}, {"$convert": {"input": {"$ifNull": ["$principal_paid", 0]}, "to": "double", "onError": 0, "onNull": 0}}]}},
+            "interest": {"$sum": {"$convert": {"input": {"$ifNull": ["$expected_interest", "$interest_accrued"]}, "to": "double", "onError": 0, "onNull": 0}}},
+            "interest_collected": {"$sum": {"$convert": {"input": {"$ifNull": ["$interest_paid", {"$ifNull": ["$loan_interest_collected", 0]}]}, "to": "double", "onError": 0, "onNull": 0}}}
+        }}]
     }}]).to_list(1)
-    t=totals[0] if totals else {}
+    metric_doc = metrics_rows[0] if metrics_rows else {}
+    count_rows = metric_doc.get("counts", [])
+    active_rows = metric_doc.get("active", [])
+    totals = metric_doc.get("totals", [])
+    total = int((count_rows[0] if count_rows else {}).get("total", 0) or 0)
+    active_count = int((active_rows[0] if active_rows else {}).get("count", 0) or 0)
+    t = totals[0] if totals else {}
     return {"items":items,"page":page,"page_size":page_size,"total":total,"active_count":active_count,
             "total_principal":round(float(t.get("principal",0) or 0),2),
             "total_outstanding":round(float(t.get("outstanding",0) or 0),2),

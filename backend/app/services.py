@@ -204,13 +204,23 @@ async def tenant_summary(tenant_id: str, member_id: str | None = None, tenant_do
         ]).to_list(1),
         member_stats_task,
         asyncio.gather(
-            db.members.count_documents({"tenant_id": tenant_id, "active": True}),
-            db.members.count_documents({"tenant_id": tenant_id}),
-            db.shares.count_documents({"tenant_id": tenant_id}),
-            db.shares.count_documents({"tenant_id": tenant_id, "status": "active"}),
-            db.shares.count_documents({"tenant_id": tenant_id, "status": {"$ne": "active"}}),
-            db.loans.count_documents({"tenant_id": tenant_id, "status": "active"}),
-            db.shares.count_documents({"tenant_id": tenant_id, "member_id": member_id, "status": "active"}) if member_id else asyncio.sleep(0, result=0),
+            db.members.aggregate([
+                {"$match": {"tenant_id": tenant_id}},
+                {"$group": {"_id": None, "active_members": {"$sum": {"$cond": [{"$eq": ["$active", True]}, 1, 0]}}, "total_members": {"$sum": 1}}},
+            ]).to_list(1),
+            db.shares.aggregate([
+                {"$match": {"tenant_id": tenant_id}},
+                {"$group": {"_id": None,
+                    "total_shares": {"$sum": 1},
+                    "active_shares": {"$sum": {"$cond": [{"$eq": ["$status", "active"]}, 1, 0]}},
+                    "inactive_shares": {"$sum": {"$cond": [{"$ne": ["$status", "active"]}, 1, 0]}},
+                    "member_active_shares": {"$sum": {"$cond": [{"$and": [{"$eq": ["$member_id", member_id]}, {"$eq": ["$status", "active"]}]}, 1, 0]}} if member_id else {"$sum": 0},
+                }},
+            ]).to_list(1),
+            db.loans.aggregate([
+                {"$match": {"tenant_id": tenant_id, "status": "active"}},
+                {"$count": "active_loans"},
+            ]).to_list(1),
         ),
         canonical_profit_task,
     )
@@ -220,7 +230,17 @@ async def tenant_summary(tenant_id: str, member_id: str | None = None, tenant_do
     tx = tx_stats_rows[0] if tx_stats_rows else {}
     exp = exp_stats_rows[0] if exp_stats_rows else {}
     member_stats = member_stats_rows[0] if member_stats_rows else {}
-    member_count, total_member_count, total_share_count, active_share_count, inactive_share_count, active_loan_count, member_share_count = counts
+    member_count_rows, share_count_rows, loan_count_rows = counts
+    member_counts = member_count_rows[0] if member_count_rows else {}
+    share_counts = share_count_rows[0] if share_count_rows else {}
+    loan_counts = loan_count_rows[0] if loan_count_rows else {}
+    member_count = int(member_counts.get("active_members", 0) or 0)
+    total_member_count = int(member_counts.get("total_members", 0) or 0)
+    total_share_count = int(share_counts.get("total_shares", 0) or 0)
+    active_share_count = int(share_counts.get("active_shares", 0) or 0)
+    inactive_share_count = int(share_counts.get("inactive_shares", 0) or 0)
+    active_loan_count = int(loan_counts.get("active_loans", 0) or 0)
+    member_share_count = int(share_counts.get("member_active_shares", 0) or 0)
 
     opening_cash = float(tenant.get("opening_cash", 0) or 0)
     opening_bank = float(tenant.get("opening_bank", 0) or 0)
