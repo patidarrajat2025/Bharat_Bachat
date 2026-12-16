@@ -8,6 +8,7 @@ from .services import backfill_legacy_expense_allocations
 from .core.config import settings
 from .core.security import hash_password
 from .core.timezone import ISTJSONResponse
+from .core.profiling import ApiPerformanceMiddleware
 from .api.v1.router import api_router
 
 logger = logging.getLogger(__name__)
@@ -120,48 +121,9 @@ async def auth_rate_limit(request: Request, call_next):
         attempts.append(now); _login_attempts[key]=attempts
     return await call_next(request)
 
-@app.middleware("http")
-async def request_timing(request: Request, call_next):
-    # Request lifecycle timing is intentionally logged for every API call so
-    # Render logs can show exactly where time is spent from request start to end.
-    # Query strings are excluded to avoid leaking user-supplied values.
-    import time
-    import secrets
+# Structured request and MongoDB timing; disabled with API_PROFILING_ENABLED=false.
+app.add_middleware(ApiPerformanceMiddleware)
 
-    started = time.perf_counter()
-    request_id = secrets.token_hex(4)
-    path = request.url.path
-    is_api = path.startswith("/api/")
-    if is_api:
-        print(f"[api:start] id={request_id} {request.method} {path}", flush=True)
-
-    response = None
-    error = None
-    try:
-        response = await call_next(request)
-        return response
-    except Exception as exc:
-        error = exc
-        raise
-    finally:
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        if response is not None:
-            response.headers["X-Process-Time-Ms"] = f"{elapsed_ms:.0f}"
-            response.headers["X-Request-Id"] = request_id
-        if is_api:
-            status = response.status_code if response is not None else 500
-            suffix = f" error={type(error).__name__}" if error else ""
-            print(
-                f"[api:end] id={request_id} {request.method} {path} "
-                f"status={status} total_ms={elapsed_ms:.0f}{suffix}",
-                flush=True,
-            )
-            if elapsed_ms >= 1000:
-                print(
-                    f"[slow-api] id={request_id} {request.method} {path} "
-                    f"{elapsed_ms:.0f}ms",
-                    flush=True,
-                )
 origins = [x.strip().rstrip("/") for x in settings.cors_origins.split(",") if x.strip()]
 # Keep production origins explicit. Do not use `*` because JWT-bearing requests use credentials.
 

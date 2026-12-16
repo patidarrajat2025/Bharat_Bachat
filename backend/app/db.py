@@ -3,6 +3,7 @@ import os
 from datetime import datetime, timezone
 from bson import ObjectId
 from pymongo import UpdateOne
+from .core.profiling import MongoCommandProfiler, PROFILING_ENABLED
 from .core.config import settings
 from .accounting_engine import to_minor, from_minor, financial_feed_source_key
 
@@ -23,6 +24,7 @@ async def connect_db():
         maxPoolSize=max(20, min(100, int(os.getenv("MONGODB_MAX_POOL_SIZE", "50")))),
         minPoolSize=max(2, min(20, int(os.getenv("MONGODB_MIN_POOL_SIZE", "5")))),
         appname="bharat-bachat-api",
+        event_listeners=[MongoCommandProfiler()] if PROFILING_ENABLED else [],
     )
     await client.admin.command("ping")
     db = client[settings.mongodb_db]
