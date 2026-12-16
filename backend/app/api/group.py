@@ -19,7 +19,7 @@ from ..core.config import settings
 from ..core.timezone import today_ist
 from ..core.cloudinary import upload_bytes, delete_asset
 from ..core.security import hash_password, normalize_phone
-from ..share_service import ensure_member_shares
+from ..share_service import ensure_member_shares, ensure_member_shares_bulk
 from ..tenant_relations import scoped_entity_query, relation_matches
 
 router=APIRouter(prefix="/group",tags=["group"])
@@ -105,51 +105,49 @@ async def ensure_financial_feed_ready(tenant_id: str):
         amount_expr={"$divide": [_mongo_amount_minor_expr(), 100]}
         account_expr={"$cond":[{"$in":[{"$ifNull":["$account",""]},[""]] },"cash","$account"]}
 
-        def account_pipeline(match):
+        # One grouped read per source/feed collection replaces twelve separate
+        # count + total + per-account aggregation calls. The returned buckets
+        # retain the same invariants: row count, signed total and account split.
+        def bucket_pipeline(match):
             return [
-                {"$match":match},
-                {"$project":{"amount":amount_expr,"account":account_expr}},
-                {"$group":{"_id":"$account","count":{"$sum":1},"total":{"$sum":"$amount"}}},
+                {"$match": match},
+                {"$project": {"amount": amount_expr, "raw_amount": {"$convert": {"input": {"$ifNull": ["$amount", 0]}, "to": "double", "onError": 0, "onNull": 0}}, "account": account_expr}},
+                {"$group": {"_id": "$account", "count": {"$sum": 1}, "total": {"$sum": "$amount"}, "raw_total": {"$sum": "$raw_amount"}}},
             ]
 
-        tx_count, expense_count, feed_tx_count, feed_expense_count, tx_sum_rows, expense_sum_rows, feed_tx_sum_rows, feed_expense_sum_rows, tx_accounts, expense_accounts, feed_tx_accounts, feed_expense_accounts = await asyncio.gather(
-            db.transactions.count_documents({"tenant_id":tenant_id}),
-            db.expenses.count_documents({"tenant_id":tenant_id}),
-            db.financial_feed.count_documents({"tenant_id":tenant_id,"source_type":"transaction"}),
-            db.financial_feed.count_documents({"tenant_id":tenant_id,"source_type":"expense"}),
-            db.transactions.aggregate([{"$match":{"tenant_id":tenant_id}},{"$group":{"_id":None,"total":{"$sum":amount_expr}}}]).to_list(1),
-            db.expenses.aggregate([{"$match":{"tenant_id":tenant_id}},{"$group":{"_id":None,"total":{"$sum":amount_expr}}}]).to_list(1),
-            db.financial_feed.aggregate([{"$match":{"tenant_id":tenant_id,"source_type":"transaction"}},{"$group":{"_id":None,"total":{"$sum":{"$ifNull":["$amount",0]}}}}]).to_list(1),
-            db.financial_feed.aggregate([{"$match":{"tenant_id":tenant_id,"source_type":"expense"}},{"$group":{"_id":None,"total":{"$sum":{"$ifNull":["$amount",0]}}}}]).to_list(1),
-            db.transactions.aggregate(account_pipeline({"tenant_id":tenant_id})).to_list(None),
-            db.expenses.aggregate(account_pipeline({"tenant_id":tenant_id})).to_list(None),
-            db.financial_feed.aggregate(account_pipeline({"tenant_id":tenant_id,"source_type":"transaction"})).to_list(None),
-            db.financial_feed.aggregate(account_pipeline({"tenant_id":tenant_id,"source_type":"expense"})).to_list(None),
+        tx_rows, expense_rows, feed_tx_rows, feed_expense_rows = await asyncio.gather(
+            db.transactions.aggregate(bucket_pipeline({"tenant_id": tenant_id})).to_list(None),
+            db.expenses.aggregate(bucket_pipeline({"tenant_id": tenant_id})).to_list(None),
+            db.financial_feed.aggregate(bucket_pipeline({"tenant_id": tenant_id, "source_type": "transaction"})).to_list(None),
+            db.financial_feed.aggregate(bucket_pipeline({"tenant_id": tenant_id, "source_type": "expense"})).to_list(None),
         )
-        source_tx_total=float((tx_sum_rows[0] if tx_sum_rows else {}).get("total",0) or 0)
-        source_expense_total=float((expense_sum_rows[0] if expense_sum_rows else {}).get("total",0) or 0)
-        feed_tx_total=float((feed_tx_sum_rows[0] if feed_tx_sum_rows else {}).get("total",0) or 0)
-        feed_expense_total=float((feed_expense_sum_rows[0] if feed_expense_sum_rows else {}).get("total",0) or 0)
 
         def account_buckets(rows, expense_source=False):
-            # Counts and signed totals per account catch Cash/Bank misclassification
-            # even when the global financial-feed sum still matches the source data.
-            buckets={}
+            buckets = {}
             for row in rows:
-                account=str(row.get("_id") or "cash")
-                total=float(row.get("total",0) or 0)
+                account = str(row.get("_id") or "cash")
+                total = float(row.get("total", 0) or 0)
                 if expense_source:
-                    total=-abs(total)
-                buckets[account]=(int(row.get("count",0) or 0),round(total,2))
+                    total = -abs(total)
+                buckets[account] = (int(row.get("count", 0) or 0), round(total, 2))
             return buckets
+
+        def totals(rows, raw=False):
+            field = "raw_total" if raw else "total"
+            return sum(int(row.get("count", 0) or 0) for row in rows), sum(float(row.get(field, 0) or 0) for row in rows)
+
+        tx_count, source_tx_total = totals(tx_rows)
+        expense_count, source_expense_total = totals(expense_rows)
+        feed_tx_count, feed_tx_total = totals(feed_tx_rows, raw=True)
+        feed_expense_count, feed_expense_total = totals(feed_expense_rows, raw=True)
 
         return (
             tx_count != feed_tx_count
             or expense_count != feed_expense_count
             or abs(source_tx_total-feed_tx_total) > 0.01
             or abs(-source_expense_total-feed_expense_total) > 0.01
-            or account_buckets(tx_accounts) != account_buckets(feed_tx_accounts)
-            or account_buckets(expense_accounts, expense_source=True) != account_buckets(feed_expense_accounts)
+            or account_buckets(tx_rows) != account_buckets(feed_tx_rows)
+            or account_buckets(expense_rows, expense_source=True) != account_buckets(feed_expense_rows)
         )
 
     # Legacy source rows without an account are treated as cash throughout the
@@ -278,8 +276,12 @@ async def dashboard(tenant_id:str,user=Depends(current_user)):
     if user.get("role")=="group_admin" and not member_id:
         member_id=str(await ensure_group_admin_member(user) or "")
 
-    summary_task=tenant_summary(tenant_id,member_id or None)
-    tenant_task=db.tenants.find_one({"_id":parse_oid(tenant_id)})
+    # Fetch the tenant once and share the document with tenant_summary; the
+    # previous dashboard path queried the same tenant collection twice.
+    tenant_row = await db.tenants.find_one({"_id":parse_oid(tenant_id)})
+    if not tenant_row:
+        raise HTTPException(404, "Group not found")
+    summary_task=tenant_summary(tenant_id,member_id or None,tenant_doc=tenant_row)
     members_task=asyncio.sleep(0,result=[])
     activity_task=group_activity(tenant_id,user=user)
     # Monthly status is intentionally kept compatible with the existing UI.
@@ -293,10 +295,9 @@ async def dashboard(tenant_id:str,user=Depends(current_user)):
         passbook_task=asyncio.sleep(0,result=[])
         loans_task=asyncio.sleep(0,result=[])
         shares_task=asyncio.sleep(0,result=[])
-    summary_row, tenant_row, member_rows, activity_rows, kist_row, personal_rows, personal_loans, shares_rows = await asyncio.gather(
-        summary_task, tenant_task, members_task, activity_task, kist_task, passbook_task, loans_task, shares_task
+    summary_row, member_rows, activity_rows, kist_row, personal_rows, personal_loans, shares_rows = await asyncio.gather(
+        summary_task, members_task, activity_task, kist_task, passbook_task, loans_task, shares_task
     )
-    if not tenant_row: raise HTTPException(404,"Group not found")
     return {"tenant":serialize(tenant_row),"summary":summary_row,"members":member_rows,"activity":activity_rows.get("items",[]) if isinstance(activity_rows,dict) else activity_rows,"activity_has_more":bool(activity_rows.get("has_more")) if isinstance(activity_rows,dict) else len(activity_rows)==10,"kist":kist_row,"personal":personal_rows,"personal_loans":personal_loans,"shares":shares_rows}
 
 @router.get("/{tenant_id}/summary")
@@ -452,11 +453,9 @@ async def members(tenant_id:str,user=Depends(current_user),page:int|None=None,pa
     share_rows=await db.shares.find({"tenant_id":tenant_id,"member_id":{"$in":ids},"status":"active"}).sort("share_no",1).to_list(20000) if ids else []
     share_map={mid:[] for mid in ids}
     for share in share_rows: share_map.setdefault(str(share["member_id"]),[]).append(share)
-    # Reconcile only legacy/incomplete member share records. Normal reads remain read-only.
-    for row in rows:
-        mid=str(row["_id"]); expected=max(1,int(row.get("shares",1) or 1))
-        if len(share_map.get(mid,[]))<expected:
-            share_map[mid]=await ensure_member_shares(row)
+    # Reconcile legacy/incomplete shares in one bulk operation for this page.
+    if any(len(share_map.get(str(row["_id"]), [])) < max(1, int(row.get("shares", 1) or 1)) for row in rows):
+        share_map = await ensure_member_shares_bulk(rows, share_rows)
     out=[]
     for row in rows:
         active_shares=share_map.get(str(row["_id"]),[])
@@ -468,12 +467,14 @@ async def members(tenant_id:str,user=Depends(current_user),page:int|None=None,pa
     # Header metrics are global to the current tenant; search/status only filters the list.
     metric_q={"tenant_id":tenant_id}
     if user["role"]=="member": metric_q["_id"]=parse_oid(user.get("member_id"))
-    total=await db.members.count_documents(metric_q)
-    active=await db.members.count_documents({**metric_q,"active":{"$ne":False}})
-    inactive=await db.members.count_documents({**metric_q,"active":False})
     share_match={"tenant_id":tenant_id,"status":"active"}
     if user["role"]=="member": share_match["member_id"]=str(user.get("member_id"))
-    share_count=await db.shares.count_documents(share_match)
+    total, active, inactive, share_count = await asyncio.gather(
+        db.members.count_documents(metric_q),
+        db.members.count_documents({**metric_q,"active":{"$ne":False}}),
+        db.members.count_documents({**metric_q,"active":False}),
+        db.shares.count_documents(share_match),
+    )
     return {"items":out,"page":page,"page_size":page_size,"total":total,"active_count":active,"inactive_count":inactive,"total_shares":share_count,"has_more":page*page_size<total}
 
 @router.post("/{tenant_id}/members-with-documents")
@@ -1158,10 +1159,8 @@ async def monthly_kist_summary(tenant_id:str,period:str,user=Depends(current_use
     shares=await db.shares.find({"tenant_id":tenant_id,"member_id":{"$in":member_ids},"status":"active"}).sort("share_no",1).to_list(20000) if member_ids else []
     shares_by_member={mid:[] for mid in member_ids}
     for sh in shares: shares_by_member.setdefault(str(sh["member_id"]),[]).append(sh)
-    for member in members:
-        mid=str(member["_id"]); expected_count=max(1,int(member.get("shares",1) or 1))
-        if len(shares_by_member.get(mid,[]))<expected_count:
-            shares_by_member[mid]=await ensure_member_shares(member)
+    if any(len(shares_by_member.get(str(member["_id"]), [])) < max(1, int(member.get("shares", 1) or 1)) for member in members):
+        shares_by_member = await ensure_member_shares_bulk(members, shares)
     # Only aggregate transactions for the currently requested member page.
     # The old query grouped the entire tenant's history even when the UI asked
     # for a page of 10 members, making the status API slower as the group grew.
@@ -1174,11 +1173,14 @@ async def monthly_kist_summary(tenant_id:str,period:str,user=Depends(current_use
         key=x.get("_id") or {}; paid_minor=int(x.get("paid_minor",0) or 0); sid=key.get("share_id")
         if sid: paid_by_share[str(sid)]=paid_minor
         elif key.get("member_id") is not None and key.get("share_no") is not None: paid_by_legacy[(str(key.get("member_id")),int(key.get("share_no")))]=paid_minor
-    exp_row=await db.expenses.aggregate([
-        {"$match":{"tenant_id":tenant_id,"date":{"$gte":start,"$lt":end}}},
-        {"$group":{"_id":None,"total_minor":{"$sum":_mongo_amount_minor_expr()}}}
-    ]).to_list(1)
-    group_expenses=float(from_minor(int((exp_row[0] if exp_row else {}).get("total_minor",0) or 0)))
+    if user["role"] == "member":
+        group_expenses = None
+    else:
+        exp_row=await db.expenses.aggregate([
+            {"$match":{"tenant_id":tenant_id,"date":{"$gte":start,"$lt":end}}},
+            {"$group":{"_id":None,"total_minor":{"$sum":_mongo_amount_minor_expr()}}}
+        ]).to_list(1)
+        group_expenses=float(from_minor(int((exp_row[0] if exp_row else {}).get("total_minor",0) or 0)))
     member_expenses=None
     if user["role"]=="member":
         allocation_row=await db.transactions.aggregate([
@@ -1256,11 +1258,15 @@ async def monthly_kist_bulk_status(tenant_id: str, period: str, page: int = 1, p
     shares=await db.shares.find({"tenant_id":tenant_id,"member_id":{"$in":member_ids},"status":"active"}).sort("share_no",1).to_list(20000) if member_ids else []
     shares_by_member={mid:[] for mid in member_ids}
     for sh in shares: shares_by_member.setdefault(str(sh["member_id"]),[]).append(sh)
-    for member in members:
-        mid=str(member["_id"]); expected_count=max(1,int(member.get("shares",1) or 1))
-        if len(shares_by_member.get(mid,[]))<expected_count and user.get("role")!="member": shares_by_member[mid]=await ensure_member_shares(member)
+    if user.get("role") != "member" and any(
+        len(shares_by_member.get(str(member["_id"]), [])) < max(1, int(member.get("shares", 1) or 1))
+        for member in members
+    ):
+        shares_by_member = await ensure_member_shares_bulk(members, shares)
+    # Restrict aggregation to this page. The previous query scanned and grouped
+    # every tenant transaction even when page_size was only 10.
     tx_rows=await db.transactions.aggregate([
-        {"$match":{"tenant_id":tenant_id,"$and":[{"$or":[{"type":"contribution"},{"type":"reversal","original_type":"contribution"}]},{"$or":[{"payment_category":"monthly_kist"},{"payment_category":None},{"payment_category":{"$exists":False}}]},{"$or":[{"period":period},{"$and":[{"period":None},{"date":{"$gte":start,"$lt":end}}]}]}]}},
+        {"$match":{"tenant_id":tenant_id,"member_id":{"$in":member_ids},"$and":[{"$or":[{"type":"contribution"},{"type":"reversal","original_type":"contribution"}]},{"$or":[{"payment_category":"monthly_kist"},{"payment_category":None},{"payment_category":{"$exists":False}}]},{"$or":[{"period":period},{"$and":[{"period":None},{"date":{"$gte":start,"$lt":end}}]}]}]}},
         {"$group":{"_id":{"member_id":"$member_id","share_id":"$share_id","share_no":"$share_no"},"paid_minor":{"$sum":_mongo_amount_minor_expr()}}}
     ]).to_list(None)
     paid_by_share={}; paid_by_legacy={}
@@ -1272,7 +1278,7 @@ async def monthly_kist_bulk_status(tenant_id: str, period: str, page: int = 1, p
     # values are historical facts; the pending UI separately previews a penalty
     # for its currently selected collection date without mutating transactions.
     penalty_rows=await db.transactions.aggregate([
-        {"$match":{"tenant_id":tenant_id,"period":period,"$or":[
+        {"$match":{"tenant_id":tenant_id,"member_id":{"$in":member_ids},"period":period,"$or":[
             {"type":"penalty","payment_category":"bc"},
             {"type":"reversal","original_type":"penalty","payment_category":"bc"},
         ]}},
@@ -2007,10 +2013,12 @@ async def accounting_view(tenant_id:str, view:str, period:str|None=None, account
     db=get_db()
     tenant=await db.tenants.find_one({"_id":parse_oid(tenant_id)})
     if not tenant: raise HTTPException(404,"Group not found")
-    # Never let a newly deployed/read-model-backed ledger race its background
-    # backfill. If source documents exist without matching feed rows, repair
-    # the read model before calculating any counts, balances or drill-down rows.
-    await ensure_financial_feed_ready(tenant_id)
+    # Only views backed by financial_feed need its consistency check. Profit is
+    # computed directly from the canonical transactions/expenses collections,
+    # so running a full feed reconciliation before it was duplicate work.
+    # Active-loan and Kist views also read their source collections directly.
+    if view in {"register", "expenses", "outflows", "closing", "interest"}:
+        await ensure_financial_feed_ready(tenant_id)
     page=max(1,page); page_size=max(1,min(page_size,50)); offset=(page-1)*page_size
 
     async def _attach_running_balances(rows, base_query, closing_balance):

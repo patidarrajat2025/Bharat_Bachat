@@ -40,6 +40,67 @@ async def ensure_member_shares(member):
     return rows
 
 
+async def ensure_member_shares_bulk(members, existing_rows=None):
+    """Reconcile missing shares for a page of members with one bulk write.
+
+    Normal reads should find complete share sets and perform no writes. This
+    compatibility path is for legacy/incomplete records only.
+    """
+    if not members:
+        return {}
+
+    db = get_db()
+    tenant_id = str(members[0]["tenant_id"])
+    member_ids = [str(member["_id"]) for member in members]
+    rows = existing_rows
+    if rows is None:
+        rows = await db.shares.find({
+            "tenant_id": tenant_id,
+            "member_id": {"$in": member_ids},
+            "status": "active",
+        }).sort("share_no", 1).to_list(None)
+
+    by_member = {member_id: [] for member_id in member_ids}
+    for row in rows:
+        by_member.setdefault(str(row["member_id"]), []).append(row)
+
+    from pymongo import UpdateOne
+    now = datetime.now(timezone.utc)
+    operations = []
+    for member in members:
+        member_id = str(member["_id"])
+        expected_count = max(1, int(member.get("shares", 1) or 1))
+        existing_numbers = {int(row.get("share_no", 0)) for row in by_member.get(member_id, [])}
+        for share_no in range(1, expected_count + 1):
+            if share_no in existing_numbers:
+                continue
+            operations.append(UpdateOne(
+                {"tenant_id": tenant_id, "member_id": member_id, "share_no": share_no},
+                {"$setOnInsert": {
+                    "tenant_id": tenant_id,
+                    "member_id": member_id,
+                    "share_no": share_no,
+                    "share_code": f"SHR-{member_id[-8:].upper()}-{share_no:02d}",
+                    "status": "active",
+                    "created_at": now,
+                }},
+                upsert=True,
+            ))
+
+    if operations:
+        await db.shares.bulk_write(operations, ordered=False)
+        rows = await db.shares.find({
+            "tenant_id": tenant_id,
+            "member_id": {"$in": member_ids},
+            "status": "active",
+        }).sort("share_no", 1).to_list(None)
+        by_member = {member_id: [] for member_id in member_ids}
+        for row in rows:
+            by_member.setdefault(str(row["member_id"]), []).append(row)
+
+    return by_member
+
+
 async def ensure_group_admin_member(user):
     """Ensure every Group Admin has a real member record + active shares.
 

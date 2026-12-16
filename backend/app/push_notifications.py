@@ -158,8 +158,8 @@ async def notify_payment(doc: dict):
                            log_slot="bc_kist" if typ == "contribution" else "loan_emi")
 
 
-async def send_monthly_reminders(now=None):
-    """Send 3rd/8th reminders to members with a balance still unpaid."""
+async def send_monthly_reminders(now=None, slot=None):
+    """Send the selected monthly reminder to members with an unpaid balance."""
     now = now or datetime.now(IST)
     if not is_configured():
         return
@@ -168,10 +168,16 @@ async def send_monthly_reminders(now=None):
     if not settings.get("enabled", True): return
     day3 = int(settings.get("day3", 3) or 3)
     day8 = int(settings.get("day8", 8) or 8)
-    if now.day == day3:
+    if slot == "day3_enabled" and now.day == day3:
         day_flag = "day3_enabled"
         reminder_time = str(settings.get("day3_time", "09:00") or "09:00")
-    elif now.day == day8:
+    elif slot == "day8_enabled" and now.day == day8:
+        day_flag = "day8_enabled"
+        reminder_time = str(settings.get("day8_time", "09:00") or "09:00")
+    elif slot is None and now.day == day3:
+        day_flag = "day3_enabled"
+        reminder_time = str(settings.get("day3_time", "09:00") or "09:00")
+    elif slot is None and now.day == day8:
         day_flag = "day8_enabled"
         reminder_time = str(settings.get("day8_time", "09:00") or "09:00")
     else:
@@ -179,7 +185,7 @@ async def send_monthly_reminders(now=None):
     if not settings.get(day_flag, True): return
     # Run at the configured IST time (or catch up after a brief service restart).
     current_hhmm = now.strftime("%H:%M")
-    if current_hhmm < reminder_time: return
+    if current_hhmm != reminder_time: return
     run_key = f"scheduler:{now.strftime('%Y-%m-%d')}:{day_flag}"
     # Unique run marker prevents the minute scheduler from overwriting the first run.
     try:

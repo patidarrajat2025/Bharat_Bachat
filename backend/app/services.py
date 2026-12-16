@@ -107,7 +107,7 @@ async def profit_report(tenant_id: str, start: datetime | None = None, end: date
             "components_minor":components,"income_entries_count":income_count,"entries":entries,"monthly":monthly}
 
 
-async def tenant_summary(tenant_id: str, member_id: str | None = None):
+async def tenant_summary(tenant_id: str, member_id: str | None = None, tenant_doc: dict | None = None):
     """Return summary balances and canonical profit from the tenant's source ledger.
 
     Balance and count buckets remain MongoDB aggregates; the profit engine streams
@@ -115,8 +115,19 @@ async def tenant_summary(tenant_id: str, member_id: str | None = None):
     """
     db = get_db()
     canonical_profit_task = profit_report(tenant_id)
+    tenant_task = asyncio.sleep(0, result=tenant_doc) if tenant_doc is not None else db.tenants.find_one({"_id": oid(tenant_id)})
+    member_stats_task = db.transactions.aggregate([
+            {"$match": {"tenant_id": tenant_id, "member_id": member_id}} if member_id else {"$match": {"tenant_id": tenant_id, "_id": {"$exists": False}}},
+            {"$project": {"type": 1, "original_type": 1, "amount": _mongo_amount_rupees_expr()}},
+            {"$group": {
+                "_id": None,
+                "regular_contributions": {"$sum": {"$cond": [{"$or": [{"$eq": ["$type", "contribution"]}, {"$and": [{"$eq": ["$type", "reversal"]}, {"$eq": ["$original_type", "contribution"]}]}]}, "$amount", 0]}},
+                "net_balance": {"$sum": "$amount"},
+                "expenses": {"$sum": {"$cond": [{"$eq": ["$type", "expense_allocation"]}, {"$abs": "$amount"}, 0]}},
+            }},
+        ]).to_list(1) if member_id else asyncio.sleep(0, result=[])
     tenant, tx_stats_rows, exp_stats_rows, member_stats_rows, counts, canonical_profit = await asyncio.gather(
-        db.tenants.find_one({"_id": oid(tenant_id)}),
+        tenant_task,
         db.transactions.aggregate([
             {"$match": {"tenant_id": tenant_id}},
             {"$project": {
@@ -191,16 +202,7 @@ async def tenant_summary(tenant_id: str, member_id: str | None = None):
                 "bank": {"$sum": {"$cond": [{"$eq": ["$account", "bank"]}, "$amount", 0]}},
             }},
         ]).to_list(1),
-        db.transactions.aggregate([
-            {"$match": {"tenant_id": tenant_id, "member_id": member_id}} if member_id else {"$match": {"tenant_id": tenant_id, "_id": {"$exists": False}}},
-            {"$project": {"type": 1, "original_type": 1, "amount": _mongo_amount_rupees_expr()}},
-            {"$group": {
-                "_id": None,
-                "regular_contributions": {"$sum": {"$cond": [{"$or": [{"$eq": ["$type", "contribution"]}, {"$and": [{"$eq": ["$type", "reversal"]}, {"$eq": ["$original_type", "contribution"]}]}]}, "$amount", 0]}},
-                "net_balance": {"$sum": "$amount"},
-                "expenses": {"$sum": {"$cond": [{"$eq": ["$type", "expense_allocation"]}, {"$abs": "$amount"}, 0]}},
-            }},
-        ]).to_list(1),
+        member_stats_task,
         asyncio.gather(
             db.members.count_documents({"tenant_id": tenant_id, "active": True}),
             db.members.count_documents({"tenant_id": tenant_id}),

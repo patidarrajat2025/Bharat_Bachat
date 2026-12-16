@@ -67,6 +67,14 @@ async def update_settings(body: PushSettingsBody, user=Depends(require_roles("su
         raise HTTPException(400, "First and second reminder dates must be different")
     values = body.model_dump(); values.update({"updated_at": datetime.now(timezone.utc), "updated_by": str(user["_id"])})
     await get_db().push_settings.update_one({"_id": "global"}, {"$set": values}, upsert=True)
+    # Replace the pending one-shot jobs immediately after a Super Admin save.
+    try:
+        from ..push_scheduler import reschedule_push_reminders
+        await reschedule_push_reminders()
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception("Push settings saved, but scheduler rescheduling failed")
+        raise HTTPException(503, "Settings saved, but scheduler could not be updated. Please retry or restart the backend.")
     return {"ok": True, **body.model_dump()}
 
 

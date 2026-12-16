@@ -43,13 +43,15 @@ def get_db() -> AsyncIOMotorDatabase:
 
 async def create_indexes():
     d = get_db()
-    # Lightweight one-time-compatible field backfill. MongoDB is schemaless, so
-    # legacy transactions are normalized into the explicit accounting buckets
-    # used by the new dashboard/loan engine without changing their amount.
-    await d.transactions.update_many({"type":"loan_repayment","principal_repaid":{"$exists":False}}, [{"$set":{"principal_repaid":{"$ifNull":["$principal",0]},"loan_interest_collected":{"$ifNull":["$interest",0]},"loan_penalty_collected":{"$ifNull":["$loan_penalty_collected",0]}}}])
-    await d.transactions.update_many({"type":"penalty","$or":[{"payment_category":"bc"},{"penalty_category":"bc"}],"bc_regular_kist_penalty":{"$exists":False}}, [{"$set":{"bc_regular_kist_penalty":{"$ifNull":["$amount",0]}}}])
-    await d.transactions.update_many({"type":"penalty","$or":[{"payment_category":"loan"},{"penalty_category":"loan"}],"loan_penalty_collected":{"$exists":False}}, [{"$set":{"loan_penalty_collected":{"$ifNull":["$amount",0]}}}])
-    await d.transactions.update_many({"type":"interest","payment_category":"other_interest","other_interest":{"$exists":False}}, [{"$set":{"other_interest":{"$ifNull":["$amount",0]}}}])
+    # Run legacy accounting-field normalization once, not on every API restart.
+    # The migration only fills missing derived fields and never changes amounts.
+    migration_id = "accounting_legacy_fields_v1"
+    if not await d.system_migrations.find_one({"_id": migration_id}):
+        await d.transactions.update_many({"type":"loan_repayment","principal_repaid":{"$exists":False}}, [{"$set":{"principal_repaid":{"$ifNull":["$principal",0]},"loan_interest_collected":{"$ifNull":["$interest",0]},"loan_penalty_collected":{"$ifNull":["$loan_penalty_collected",0]}}}])
+        await d.transactions.update_many({"type":"penalty","$or":[{"payment_category":"bc"},{"penalty_category":"bc"}],"bc_regular_kist_penalty":{"$exists":False}}, [{"$set":{"bc_regular_kist_penalty":{"$ifNull":["$amount",0]}}}])
+        await d.transactions.update_many({"type":"penalty","$or":[{"payment_category":"loan"},{"penalty_category":"loan"}],"loan_penalty_collected":{"$exists":False}}, [{"$set":{"loan_penalty_collected":{"$ifNull":["$amount",0]}}}])
+        await d.transactions.update_many({"type":"interest","payment_category":"other_interest","other_interest":{"$exists":False}}, [{"$set":{"other_interest":{"$ifNull":["$amount",0]}}}])
+        await d.system_migrations.update_one({"_id": migration_id}, {"$setOnInsert": {"completed_at": datetime.now(timezone.utc)}}, upsert=True)
     # Authentication / tenant isolation
     await d.users.create_index("phone", unique=True)
     await d.users.create_index([("tenant_id", 1), ("role", 1)])
@@ -75,8 +77,11 @@ async def create_indexes():
     # MongoDB partial indexes support $type here, but not $ne. Remove legacy
     # empty-string placeholders before building the unique indexes; missing/null
     # keys remain outside the partial index, while every real string key is unique.
-    for collection in (d.transactions, d.loans, d.loan_requests, d.expenses):
-        await collection.update_many({"idempotency_key": ""}, {"$unset": {"idempotency_key": ""}})
+    cleanup_id = "empty_idempotency_keys_v1"
+    if not await d.system_migrations.find_one({"_id": cleanup_id}):
+        for collection in (d.transactions, d.loans, d.loan_requests, d.expenses):
+            await collection.update_many({"idempotency_key": ""}, {"$unset": {"idempotency_key": ""}})
+        await d.system_migrations.update_one({"_id": cleanup_id}, {"$setOnInsert": {"completed_at": datetime.now(timezone.utc)}}, upsert=True)
     await d.transactions.create_index([("tenant_id", 1), ("idempotency_key", 1)], unique=True, partialFilterExpression={"idempotency_key":{"$type":"string"}}, name="tenant_transaction_idempotency_unique")
     await d.loans.create_index([("tenant_id", 1), ("idempotency_key", 1)], unique=True, partialFilterExpression={"idempotency_key":{"$type":"string"}}, name="tenant_loan_idempotency_unique")
     await d.loan_requests.create_index([("tenant_id", 1), ("idempotency_key", 1)], unique=True, partialFilterExpression={"idempotency_key":{"$type":"string"}}, name="tenant_loan_request_idempotency_unique")
@@ -112,8 +117,22 @@ async def create_indexes():
     await d.transactions.create_index([("tenant_id", 1), ("date", -1), ("created_at", -1), ("_id", -1)])
     await d.transactions.create_index([("tenant_id", 1), ("member_id", 1), ("date", -1), ("created_at", -1), ("_id", -1)])
     await d.transactions.create_index([("tenant_id", 1), ("member_id", 1), ("date", -1)])
+    # Monthly Kist status aggregates are scoped to the requested member page
+    # and billing period; these indexes support that bounded query shape.
+    await d.transactions.create_index([("tenant_id", 1), ("member_id", 1), ("period", 1), ("type", 1)], name="tenant_member_period_type_kist")
+    await d.transactions.create_index([("tenant_id", 1), ("period", 1), ("type", 1)], name="tenant_period_type_penalty")
     await d.transactions.create_index([("tenant_id", 1), ("share_id", 1), ("date", -1)])
     await d.transactions.create_index([("tenant_id", 1), ("type", 1), ("date", -1)])
+    # Active-loan EMI coverage reads repayment rows by tenant + loan + type.
+    # This avoids scanning a tenant's complete transaction history per loan view.
+    await d.transactions.create_index(
+        [("tenant_id", 1), ("loan_id", 1), ("type", 1)],
+        name="tenant_loan_repayment_lookup",
+    )
+    await d.members.create_index(
+        [("tenant_id", 1), ("first_name", 1), ("_id", 1)],
+        name="tenant_member_name_page",
+    )
     await d.transactions.create_index([("tenant_id", 1), ("expense_id", 1), ("type", 1)])
     await d.transactions.create_index([("tenant_id", 1), ("bc_penalty_key", 1)], unique=True, partialFilterExpression={"bc_penalty_key":{"$type":"string"}})
     await d.transactions.create_index([("tenant_id", 1), ("loan_interest_key", 1)])
