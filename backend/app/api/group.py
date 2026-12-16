@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 # ledger drill-downs never show empty/zero data just because the background
 # backfill has not finished yet.
 _feed_repair_lock=asyncio.Lock()
+_feed_normalized_tenants=set()
+_feed_health_checked_at={}
+_FEED_HEALTH_CACHE_SECONDS=20
 
 
 def _doc_amount_minor(row: dict, minor_field: str = "amount_minor", amount_field: str = "amount") -> int:
@@ -153,21 +156,53 @@ async def ensure_financial_feed_ready(tenant_id: str):
             or account_buckets(expense_rows, expense_source=True) != account_buckets(feed_expense_rows)
         )
 
-    # Legacy source rows without an account are treated as cash throughout the
-    # dashboard; normalize the materialized rows to the same default so the
-    # cash statement and group summary agree.
-    await db.financial_feed.update_many({"tenant_id":tenant_id,"$or":[{"account":{"$exists":False}},{"account":None},{"account":""}]},{"$set":{"account":"cash"}})
-    # Normalize legacy positive expense feed rows once. Expense entries are
-    # debits in the universal register and therefore must have a negative sign.
-    await db.financial_feed.update_many({"tenant_id":tenant_id,"source_type":"expense","amount":{"$gt":0}},[{"$set":{"amount":{"$multiply":["$amount",-1]},"amount_minor":{"$multiply":["$amount_minor",-1]}}}])
+    # Normalize legacy feed rows once per tenant, not on every GET. These
+    # updates are idempotent but otherwise add two write round-trips to every
+    # Register/ledger page load even when the read model is already healthy.
+    if tenant_id not in _feed_normalized_tenants:
+        migration_id = f"financial_feed_legacy_normalized_v1:{tenant_id}"
+        migration = await db.system_migrations.find_one({"_id": migration_id}, {"_id": 1})
+        if migration:
+            _feed_normalized_tenants.add(tenant_id)
+        else:
+            async with _feed_repair_lock:
+                if tenant_id not in _feed_normalized_tenants:
+                    migration = await db.system_migrations.find_one({"_id": migration_id}, {"_id": 1})
+                    if not migration:
+                        await db.financial_feed.update_many(
+                            {"tenant_id": tenant_id, "$or": [{"account": {"$exists": False}}, {"account": None}, {"account": ""}]},
+                            {"$set": {"account": "cash"}},
+                        )
+                        await db.financial_feed.update_many(
+                            {"tenant_id": tenant_id, "source_type": "expense", "amount": {"$gt": 0}},
+                            [{"$set": {"amount": {"$multiply": ["$amount", -1]}, "amount_minor": {"$multiply": ["$amount_minor", -1]}}}],
+                        )
+                        await db.system_migrations.update_one(
+                            {"_id": migration_id},
+                            {"$setOnInsert": {"completed_at": datetime.now(timezone.utc)}},
+                            upsert=True,
+                        )
+                    _feed_normalized_tenants.add(tenant_id)
+
+    # The canonical write paths keep source and feed rows synchronized. Retain
+    # the reconciliation as a safety net, but avoid repeating its four grouped
+    # collection scans during rapid page navigation.
+    if perf_counter() - _feed_health_checked_at.get(tenant_id, 0.0) < _FEED_HEALTH_CACHE_SECONDS:
+        return
+
     if not await needs_repair():
+        _feed_health_checked_at[tenant_id] = perf_counter()
         return
     async with _feed_repair_lock:
         if await needs_repair():
             await backfill_financial_feed(tenant_id)
-            # The idempotent backfill refreshes source values. Re-normalize any
-            # legacy expense rows it has just upserted before they are queried.
-            await db.financial_feed.update_many({"tenant_id":tenant_id,"source_type":"expense","amount":{"$gt":0}},[{"$set":{"amount":{"$multiply":["$amount",-1]},"amount_minor":{"$multiply":["$amount_minor",-1]}}}])
+            # Backfill can re-upsert legacy positive expense rows. Normalize
+            # only on this exceptional repair path, never on every read.
+            await db.financial_feed.update_many(
+                {"tenant_id": tenant_id, "source_type": "expense", "amount": {"$gt": 0}},
+                [{"$set": {"amount": {"$multiply": ["$amount", -1]}, "amount_minor": {"$multiply": ["$amount_minor", -1]}}}],
+            )
+        _feed_health_checked_at[tenant_id] = perf_counter()
 
 def as_id(v): return str(v)
 
@@ -286,21 +321,31 @@ async def dashboard(tenant_id:str,user=Depends(current_user)):
         raise HTTPException(404, "Group not found")
     summary_task=tenant_summary(tenant_id,member_id or None,tenant_doc=tenant_row)
     members_task=asyncio.sleep(0,result=[])
-    activity_task=group_activity(tenant_id,user=user)
+    # Dashboard only renders the activity page and its has-more indicator; it
+    # does not display the full collection count. Skip that extra count query.
+    activity_task=_group_activity_impl(tenant_id,user=user,include_total=False)
     # Monthly status is intentionally kept compatible with the existing UI.
     month=datetime.now(timezone.utc).strftime("%Y-%m")
-    kist_task=monthly_kist_summary(tenant_id,month,user)
+    kist_task=_monthly_kist_summary_impl(tenant_id,month,user,tenant_doc=tenant_row)
     if member_id:
-        passbook_task=passbook(tenant_id,member_id,user=user)
+        # Resolve the shared member document concurrently with the other
+        # dashboard sections, then pass it to both personal read paths.
+        member_doc_task=get_member(db,tenant_id,member_id)
         loans_task=loans(tenant_id,member_id,user=user)
-        shares_task=member_shares(tenant_id,member_id,user=user)
     else:
-        passbook_task=asyncio.sleep(0,result=[])
+        member_doc_task=asyncio.sleep(0,result=None)
         loans_task=asyncio.sleep(0,result=[])
-        shares_task=asyncio.sleep(0,result=[])
-    summary_row, member_rows, activity_rows, kist_row, personal_rows, personal_loans, shares_rows = await asyncio.gather(
-        summary_task, members_task, activity_task, kist_task, passbook_task, loans_task, shares_task
+    summary_row, member_rows, activity_rows, kist_row, member_doc, personal_loans = await asyncio.gather(
+        summary_task, members_task, activity_task, kist_task, member_doc_task, loans_task
     )
+    if member_id:
+        personal_rows, shares_rows = await asyncio.gather(
+            _passbook_impl(tenant_id,member_id,user=user,member_doc=member_doc),
+            _member_shares_impl(tenant_id,member_id,user=user,member_doc=member_doc),
+        )
+    else:
+        personal_rows=[]
+        shares_rows=[]
     return {"tenant":serialize(tenant_row),"summary":summary_row,"members":member_rows,"activity":activity_rows.get("items",[]) if isinstance(activity_rows,dict) else activity_rows,"activity_has_more":bool(activity_rows.get("has_more")) if isinstance(activity_rows,dict) else len(activity_rows)==10,"kist":kist_row,"personal":personal_rows,"personal_loans":personal_loans,"shares":shares_rows}
 
 @router.get("/{tenant_id}/summary")
@@ -668,10 +713,14 @@ async def member_activity(tenant_id:str,member_id:str,page:int=1,page_size:int=1
 
 @router.get("/{tenant_id}/members/{member_id}/shares")
 async def member_shares(tenant_id:str,member_id:str,user=Depends(current_user)):
+    return await _member_shares_impl(tenant_id,member_id,user=user)
+
+
+async def _member_shares_impl(tenant_id:str,member_id:str,user,member_doc:dict|None=None):
     await tenant_guard(user,tenant_id)
     if user["role"]=="member" and str(user.get("member_id"))!=member_id:
         raise HTTPException(403,"Member access denied")
-    m=await get_member(get_db(),tenant_id,member_id)
+    m=member_doc or await get_member(get_db(),tenant_id,member_id)
     rows=await ensure_member_shares(m)
     return [serialize(x) for x in rows]
 
@@ -1152,13 +1201,12 @@ async def contribution(tenant_id:str,body:ContributionCreate,user=Depends(admin_
     dt=datetime.combine(body.date or today_ist(),datetime.min.time(),tzinfo=timezone.utc)
     return {"id":await insert_tx(tenant_id,body.member_id,"contribution",body.amount,body.account,user,share_id=str(share["_id"]),share_no=body.share_no,payment_category="manual_contribution",date=dt,note=body.note,idempotency_key=body.idempotency_key)}
 
-@router.get("/{tenant_id}/monthly-kist-summary")
-async def monthly_kist_summary(tenant_id:str,period:str,user=Depends(current_user)):
+async def _monthly_kist_summary_impl(tenant_id:str,period:str,user,tenant_doc:dict|None=None):
     await tenant_guard(user,tenant_id); db=get_db()
     import re
     if not re.fullmatch(r"\d{4}-\d{2}",period): raise HTTPException(400,"Period must be YYYY-MM")
     y,m=map(int,period.split("-")); start=datetime(y,m,1,tzinfo=timezone.utc); end=datetime(y+1,1,1,tzinfo=timezone.utc) if m==12 else datetime(y,m+1,1,tzinfo=timezone.utc)
-    tenant=await db.tenants.find_one({"_id":parse_oid(tenant_id)})
+    tenant=tenant_doc or await db.tenants.find_one({"_id":parse_oid(tenant_id)})
     expected_per_share_minor=to_minor((tenant or {}).get("kist_per_share",500))
     expected_per_share=float(from_minor(expected_per_share_minor))
     member_query={"tenant_id":tenant_id,"active":True}
@@ -1218,6 +1266,11 @@ async def monthly_kist_summary(tenant_id:str,period:str,user=Depends(current_use
     if user["role"]=="member": result["member_expenses"]=member_expenses
     else: result["group_expenses"]=group_expenses
     return result
+
+
+@router.get("/{tenant_id}/monthly-kist-summary")
+async def monthly_kist_summary(tenant_id:str,period:str,user=Depends(current_user)):
+    return await _monthly_kist_summary_impl(tenant_id,period,user)
 
 @router.get("/{tenant_id}/monthly-kist/{member_id}")
 async def monthly_kist_status(tenant_id:str,member_id:str,period:str,user=Depends(admin_user)):
@@ -1882,36 +1935,73 @@ async def loan_eligibility(tenant_id:str,member_id:str,amount:float|None=None,mo
 
 @router.get("/{tenant_id}/activity")
 async def group_activity(tenant_id:str,page:int=1,page_size:int=10,user=Depends(current_user)):
-    """Dashboard activity feed: exactly one MongoDB page of the materialized feed."""
-    await tenant_guard(user,tenant_id); db=get_db(); page=max(1,page); page_size=max(1,min(page_size,50)); q={"tenant_id":tenant_id}
-    if user.get("role")=="member": q["member_id"]=str(user.get("member_id") or "")
-    total=await db.financial_feed.count_documents(q)
-    if total==0:
-        # Safe compatibility fallback while the asynchronous legacy read-model backfill finishes.
-        tx_q={"tenant_id":tenant_id,"type":{"$ne":"expense_allocation"}}; ex_q={"tenant_id":tenant_id}
-        if user.get("role")=="member": tx_q["member_id"]=str(user.get("member_id") or ""); ex_q={"tenant_id":tenant_id,"_id":{"$exists":False}}
-        tx=await db.transactions.find(tx_q).sort([("date",-1),("created_at",-1),("_id",-1)]).limit(page*page_size).to_list(page*page_size)
-        ex=await db.expenses.find(ex_q).sort([("date",-1),("created_at",-1),("_id",-1)]).limit(page*page_size).to_list(page*page_size)
-        rows=[]
-        for x in tx:
-            y=dict(x); y["source_type"]="transaction"; y["source_id"]=str(x["_id"]); rows.append(y)
-        for x in ex:
-            y=dict(x); y["source_type"]="expense"; y["source_id"]=str(x["_id"]); y["type"]="expense"; y["amount"]=-abs(float(x.get("amount",0) or 0)); rows.append(y)
-        rows.sort(key=lambda x:(x.get("date") or x.get("created_at") or "",x.get("created_at") or "",str(x.get("_id"))),reverse=True)
-        total=len(rows); rows=rows[(page-1)*page_size:page*page_size]
+    return await _group_activity_impl(tenant_id,page,page_size,user,include_total=True)
+
+
+async def _group_activity_impl(tenant_id:str,page:int=1,page_size:int=10,user=None,include_total:bool=True):
+    """Activity feed with an optional exact total for internal dashboard reads."""
+    await tenant_guard(user,tenant_id)
+    db=get_db()
+    page=max(1,page)
+    page_size=max(1,min(page_size,50))
+    q={"tenant_id":tenant_id}
+    if user.get("role")=="member":
+        q["member_id"]=str(user.get("member_id") or "")
+
+    has_more=False
+    if include_total:
+        total=await db.financial_feed.count_documents(q)
+        feed_rows_exist=total>0
     else:
+        total=None
+        # Dashboard only needs the first page and has_more. A page-size+1 read
+        # both detects an empty read model and avoids a separate count command.
+        fetch_limit=page_size+1
+        rows=await db.financial_feed.find(q).sort([("date",-1),("created_at",-1),("_id",-1)]).skip((page-1)*page_size).limit(fetch_limit).to_list(fetch_limit)
+        feed_rows_exist=bool(rows)
+        if feed_rows_exist:
+            has_more=len(rows)>page_size
+            rows=rows[:page_size]
+
+    if not feed_rows_exist:
+        # Safe compatibility fallback while the asynchronous legacy read-model backfill finishes.
+        tx_q={"tenant_id":tenant_id,"type":{"$ne":"expense_allocation"}}
+        ex_q={"tenant_id":tenant_id}
+        if user.get("role")=="member":
+            tx_q["member_id"]=str(user.get("member_id") or "")
+            ex_q={"tenant_id":tenant_id,"_id":{"$exists":False}}
+        fallback_limit=page*page_size+(0 if include_total else 1)
+        tx=await db.transactions.find(tx_q).sort([("date",-1),("created_at",-1),("_id",-1)]).limit(fallback_limit).to_list(fallback_limit)
+        ex=await db.expenses.find(ex_q).sort([("date",-1),("created_at",-1),("_id",-1)]).limit(fallback_limit).to_list(fallback_limit)
+        merged=[]
+        for x in tx:
+            y=dict(x); y["source_type"]="transaction"; y["source_id"]=str(x["_id"]); merged.append(y)
+        for x in ex:
+            y=dict(x); y["source_type"]="expense"; y["source_id"]=str(x["_id"]); y["type"]="expense"; y["amount"]=-abs(float(x.get("amount",0) or 0)); merged.append(y)
+        merged.sort(key=lambda x:(x.get("date") or x.get("created_at") or "",x.get("created_at") or "",str(x.get("_id"))),reverse=True)
+        if include_total:
+            total=len(merged)
+        else:
+            has_more=len(merged)>page*page_size
+        start=(page-1)*page_size
+        rows=merged[start:start+page_size]
+    elif include_total:
         rows=await db.financial_feed.find(q).sort([("date",-1),("created_at",-1),("_id",-1)]).skip((page-1)*page_size).limit(page_size).to_list(page_size)
-    items=[]; mids=[]
+
+    items=[]
+    mids=[]
     for x in rows:
         if x.get("member_id"):
-            try: mids.append(parse_oid(str(x["member_id"])))
-            except Exception: pass
+            try:
+                mids.append(parse_oid(str(x["member_id"])))
+            except Exception:
+                pass
     docs=await db.members.find({"tenant_id":tenant_id,"_id":{"$in":mids}}).to_list(len(mids) or 1) if mids else []
     names={str(m["_id"]):f'{m.get("first_name","")} {m.get("last_name","")}'.strip() for m in docs}
     for x in rows:
         amount=float(x.get("amount",0) or 0)
         items.append({"kind":x.get("source_type","transaction"),"id":str(x.get("source_id") or x.get("_id")),"type":str(x.get("type","Transaction")).replace("_"," ").title(),"amount":amount,"account":x.get("account","cash"),"date":str(x.get("date") or x.get("created_at")),"created_at":str(x.get("created_at") or x.get("date")),"note":x.get("note","") or x.get("category","") or "","member_name":names.get(str(x.get("member_id")),""),"member_id":x.get("member_id"),"payment_category":x.get("payment_category")})
-    return {"items":items,"page":page,"page_size":page_size,"has_more":page*page_size<total,"total":total}
+    return {"items":items,"page":page,"page_size":page_size,"has_more":has_more if not include_total else page*page_size<total,"total":total}
 
 @router.get("/{tenant_id}/accounting-reconciliation")
 async def accounting_reconciliation(tenant_id: str, user=Depends(admin_user)):
@@ -2064,12 +2154,11 @@ async def accounting_view(tenant_id:str, view:str, period:str|None=None, account
             base_feed={"tenant_id":tenant_id,"$or":[{"source_type":"expense"},{"source_type":"transaction","type":{"$nin":["expense_allocation","expense"]},"expense_id":None}]}
             if account: base_feed["account"]=account
             direction=(filter or period or "all").lower() if view=="register" else "closing"
-            # Summary cards must always use the complete bank book. The selected
-            # inflow/outflow filter controls only the rows shown below them.
-            summary_agg=await db.financial_feed.aggregate([{"$match":base_feed},{"$group":{"_id":None,"credits":{"$sum":{"$cond":[{"$gt":["$amount",0]},"$amount",0]}},"debits":{"$sum":{"$cond":[{"$lt":["$amount",0]},{"$abs":"$amount"},0]}},"count":{"$sum":1}}}]).to_list(1)
-            a=summary_agg[0] if summary_agg else {}
-            credits=round(float(a.get("credits",0) or 0),2); debits=round(float(a.get("debits",0) or 0),2)
-            opening_cash=float(tenant.get("opening_cash",0) or 0); opening_bank=float(tenant.get("opening_bank",0) or 0)
+            # Summary cards always use the complete bank book. Fetch the page,
+            # selected-filter count/total, and overall summary in one $facet
+            # command instead of separate aggregate/find/count round-trips.
+            opening_cash=float(tenant.get("opening_cash",0) or 0)
+            opening_bank=float(tenant.get("opening_bank",0) or 0)
             opening=(opening_cash+opening_bank) if not account else (opening_cash if account=="cash" else opening_bank)
             display_feed=dict(base_feed)
             opening_mode = view=="register" and direction=="opening"
@@ -2077,9 +2166,40 @@ async def accounting_view(tenant_id:str, view:str, period:str|None=None, account
                 if direction=="inflows": display_feed["amount"]={"$gt":0}
                 elif direction=="outflows": display_feed["amount"]={"$lt":0}
             q=display_feed
-            # Opening balance is a distinct, explicit starting entry; it must not
-            # be represented by an impossible query (_id does not exist).
-            rows=[] if opening_mode else await db.financial_feed.find(q).sort([("date",-1),("created_at",-1),("_id",-1)]).skip(offset).limit(page_size).to_list(page_size)
+            selected_match=[]
+            if direction=="inflows": selected_match=[{"$match":{"amount":{"$gt":0}}}]
+            elif direction=="outflows": selected_match=[{"$match":{"amount":{"$lt":0}}}]
+            facet_rows=[{"$sort":{"date":-1,"created_at":-1,"_id":-1}},{"$skip":offset},{"$limit":page_size}]
+            selected_pipeline=selected_match+[{
+                "$group":{"_id":None,"count":{"$sum":1},"total":{"$sum":{"$abs":{"$ifNull":["$amount",0]}}}}
+            }]
+            facet_result=await db.financial_feed.aggregate([
+                {"$match":base_feed},
+                {"$facet":{
+                    "summary":[{"$group":{"_id":None,
+                        "credits":{"$sum":{"$cond":[{"$gt":["$amount",0]},"$amount",0]}},
+                        "debits":{"$sum":{"$cond":[{"$lt":["$amount",0]},{"$abs":"$amount"},0]}},
+                        "count":{"$sum":1}
+                    }}],
+                    "rows":([] if opening_mode else selected_match+facet_rows),
+                    "selected":([] if opening_mode else selected_pipeline),
+                }}
+            ]).to_list(1)
+            facet=facet_result[0] if facet_result else {}
+            summary_doc=(facet.get("summary") or [{}])[0]
+            selected_doc=(facet.get("selected") or [{}])[0]
+            rows=facet.get("rows") or []
+            credits=round(float(summary_doc.get("credits",0) or 0),2)
+            debits=round(float(summary_doc.get("debits",0) or 0),2)
+            total=1 if opening_mode else int(selected_doc.get("count",0) or 0)
+            if direction=="inflows":
+                display_credits=round(float(selected_doc.get("total",0) or 0),2)
+                display_debits=0.0
+            elif direction=="outflows":
+                display_credits=0.0
+                display_debits=round(float(selected_doc.get("total",0) or 0),2)
+            else:
+                display_credits=display_debits=0.0
             if view=="closing" or direction=="closing":
                 rows=await _attach_running_balances(rows,q,opening+credits-debits)
             member_ids=[]
@@ -2093,22 +2213,8 @@ async def accounting_view(tenant_id:str, view:str, period:str|None=None, account
             for r in rows:
                 amount=float(r.get("amount",0) or 0); name=names.get(str(r.get("member_id")),"")
                 entries.append({"id":str(r.get("source_id") or r.get("_id")),"date":str(r.get("date") or r.get("created_at")),"member_id":r.get("member_id"),"member_name":name,"type":r.get("type","transaction"),"amount":round(abs(amount),2),"account":r.get("account","cash"),"note":r.get("note","") or r.get("category","") or "","direction":"Credit" if amount>=0 else "Debit","entry_type":"Credit" if amount>=0 else "Debit","payment_category":r.get("payment_category"),"reason":r.get("note","") or r.get("category","") or r.get("type","Transaction"),"running_balance":r.get("running_balance")})
-            total=1 if opening_mode else await db.financial_feed.count_documents(q)
             if opening_mode:
                 entries=[{"id":f"opening-{tenant_id}-{account or 'group'}","date":str(tenant.get("created_at") or ""),"member_id":None,"member_name":"","type":"Opening Balance","amount":abs(round(opening,2)),"account":account or "cash","note":"Opening balance","direction":"Credit" if opening>=0 else "Debit","entry_type":"Credit" if opening>=0 else "Debit","payment_category":None,"reason":"Starting group balance","running_balance":round(opening,2)}]
-            # Drill-down totals must be global for the selected filter, not just
-            # the current 10-row page; otherwise cards appear to repeat values or
-            # change when the user scrolls to the next page.
-            if view=="register" and direction in ("inflows","outflows"):
-                filtered_total_rows=await db.financial_feed.aggregate([
-                    {"$match":q},
-                    {"$group":{"_id":None,"total":{"$sum":{"$abs":{"$ifNull":["$amount",0]}}}}},
-                ]).to_list(1)
-                filtered_total=round(float((filtered_total_rows[0] if filtered_total_rows else {}).get("total",0) or 0),2)
-                display_credits=filtered_total if direction=="inflows" else 0.0
-                display_debits=filtered_total if direction=="outflows" else 0.0
-            else:
-                display_credits=0.0; display_debits=0.0
             return {"view":view,"filter":direction,"account":account,"account_label":("Bank Deposit" if account=="bank" else "Cash Deposit" if account=="cash" else "Group Active Account Balance"),"entries":entries,"has_more":False if opening_mode else offset+len(entries)<total,"total_entries":total,"total_credits":credits,"total_debits":debits,"grand_total":round(opening,2) if direction=="opening" else round(opening+credits-debits,2) if direction=="closing" else display_credits if direction=="inflows" else display_debits if direction=="outflows" else round(credits-debits,2),"opening_balance":round(opening,2),"closing_balance":round(opening+credits-debits,2),"opening_cash":opening_cash,"opening_bank":opening_bank}
 
         if view=="expenses":
@@ -3369,9 +3475,13 @@ async def delete_expense_proof(tenant_id:str,expense_id:str,user=Depends(admin_u
 
 @router.get("/{tenant_id}/passbook/{member_id}")
 async def passbook(tenant_id:str,member_id:str,from_date:date|None=None,to_date:date|None=None,share_no:int|None=None,account:str|None=None,book:str|None=None,page:int=1,page_size:int=10,user=Depends(current_user)):
+    return await _passbook_impl(tenant_id,member_id,from_date,to_date,share_no,account,book,page,page_size,user)
+
+
+async def _passbook_impl(tenant_id:str,member_id:str,from_date:date|None=None,to_date:date|None=None,share_no:int|None=None,account:str|None=None,book:str|None=None,page:int=1,page_size:int=10,user=None,member_doc:dict|None=None):
     await tenant_guard(user,tenant_id)
     if user["role"]=="member" and str(user.get("member_id"))!=member_id: raise HTTPException(403,"Member access denied")
-    member=await get_member(get_db(),tenant_id,member_id); db=get_db(); q={"tenant_id":tenant_id,"member_id":member_id}
+    db=get_db(); member=member_doc or await get_member(db,tenant_id,member_id); q={"tenant_id":tenant_id,"member_id":member_id}
     if share_no:q["share_no"]=share_no
     if account:q["account"]=account
     if book=="expense":q["type"]="expense_allocation"
