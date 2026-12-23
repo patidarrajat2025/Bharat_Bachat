@@ -95,7 +95,11 @@ async def build_backup_package(backup_id: str, backup_type: str, actor: dict[str
         package_path = temp_root / f"BharatBachat_Full_Backup_{created_at.strftime('%Y%m%d_%H%M%S_UTC')}.zip"
         # Capture all non-system collections and views, including collections
         # added after this feature is deployed. No hard-coded collection allowlist.
-        collection_infos = await db.list_collections().to_list(length=None)
+        # Motor's Database.list_collections() is awaitable and resolves to a
+        # CommandCursor. Await it before consuming the cursor; chaining
+        # .to_list() directly onto the coroutine raises AttributeError.
+        collection_cursor = await db.list_collections()
+        collection_infos = await collection_cursor.to_list(length=None)
         collection_infos = [x for x in collection_infos if not x.get("name", "").startswith("system.")]
         entries: list[dict[str, Any]] = []
         file_checksums: dict[str, str] = {}
