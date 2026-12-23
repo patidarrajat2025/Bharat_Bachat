@@ -1,0 +1,99 @@
+name: Bharat Bachat MongoDB Backup
+
+on:
+  schedule:
+    # Daily backup: 02:00 AM IST
+    - cron: "30 20 * * *"
+
+    # Cycle-close backup: 11:00 PM IST on the 10th
+    - cron: "30 17 10 * *"
+
+    # Monthly verified backup: 05:00 AM IST on the 11th
+    - cron: "30 23 10 * *"
+
+  workflow_dispatch:
+    inputs:
+      backup_label:
+        description: Select backup type
+        required: true
+        type: choice
+        options:
+          - daily
+          - cycle-close
+          - monthly-verified
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bharat-bachat-mongodb-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: Run encrypted MongoDB backup
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      MONGODB_URI: ${{ secrets.MONGODB_URI }}
+      MONGODB_DB: ${{ secrets.MONGODB_DB || 'bharat_bachat' }}
+      BACKUP_ENABLED: ${{ secrets.BACKUP_ENABLED || 'true' }}
+      BACKUP_RETENTION_DAYS: ${{ secrets.BACKUP_RETENTION_DAYS || '30' }}
+      GOOGLE_DRIVE_CLIENT_ID: ${{ secrets.GOOGLE_DRIVE_CLIENT_ID }}
+      GOOGLE_DRIVE_CLIENT_SECRET: ${{ secrets.GOOGLE_DRIVE_CLIENT_SECRET }}
+      GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
+      BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validate backup configuration
+        shell: bash
+        run: |
+          test -n "$MONGODB_URI" || (echo "MONGODB_URI is missing" && exit 1)
+          test -n "$GOOGLE_DRIVE_CLIENT_ID" || (echo "Google Client ID is missing" && exit 1)
+          test -n "$GOOGLE_DRIVE_CLIENT_SECRET" || (echo "Google Client Secret is missing" && exit 1)
+          test -n "$GOOGLE_DRIVE_REFRESH_TOKEN" || (echo "Google Refresh Token is missing" && exit 1)
+          test -n "$BACKUP_ENCRYPTION_KEY" || (echo "Backup Encryption Key is missing" && exit 1)
+          test "$BACKUP_ENABLED" = "true" || (echo "Backup is disabled" && exit 1)
+
+      - name: Determine backup type
+        id: backup_type
+        shell: bash
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          MANUAL_LABEL: ${{ inputs.backup_label }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            LABEL="$MANUAL_LABEL"
+          else
+            case "$SCHEDULE" in
+              "30 20 * * *") LABEL="daily" ;;
+              "30 17 10 * *") LABEL="cycle-close" ;;
+              "30 23 10 * *") LABEL="monthly-verified" ;;
+              *) echo "Unknown schedule: $SCHEDULE"; exit 1 ;;
+            esac
+          fi
+
+          echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+          echo "Selected backup type: $LABEL"
+
+      - name: Execute MongoDB backup
+        working-directory: backend
+        run: |
+          python -m app.backup.cli --label "${{ steps.backup_type.outputs.label }}"
