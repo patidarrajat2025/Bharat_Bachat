@@ -135,7 +135,7 @@ async def build_backup_package(backup_id: str, backup_type: str, actor: dict[str
                         writer = csv.writer(csv_out)
                         writer.writerow(["_id", "document_json"])
                         collection = db[name].with_options(read_concern=ReadConcern("majority"))
-                        cursor = collection.find({}, no_cursor_timeout=True).batch_size(500)
+                        cursor = collection.find({}).batch_size(500)
                         try:
                             async for document in cursor:
                                 bson_out.write(BSON.encode(document, codec_options=db[name].codec_options))
