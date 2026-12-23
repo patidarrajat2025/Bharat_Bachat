@@ -1,33 +1,48 @@
-- name: Diagnose backend structure
+name: Bharat Bachat MongoDB Backup
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    name: Diagnose Backup Module Location
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Diagnose repository structure
         shell: bash
         run: |
           set -e
 
-          echo "Repository root:"
+          echo "========== REPOSITORY ROOT =========="
           pwd
-
-          echo "Root files:"
           ls -la
 
-          echo "Backend files:"
-          ls -la backend/ || true
+          echo "========== BACKEND DIRECTORY =========="
+          if [ -d backend ]; then
+            ls -la backend
+          else
+            echo "Backend directory not found at root"
+          fi
 
-          echo "Searching backup CLI:"
-          find . -maxdepth 6 -type f \( \
-            -name "cli.py" -o \
-            -name "__init__.py" \
-          \) | grep -E 'backup|app/__init__' || true
+          echo "========== SEARCH BACKUP CLI =========="
+          find . -maxdepth 8 -type f -name "cli.py" -print
 
-          echo "Checking expected locations:"
-          for path in \
-            backend/app/backup/cli.py \
-            backend/app/__init__.py \
-            app/backup/cli.py \
-            app/__init__.py
-          do
-            if [ -f "$path" ]; then
-              echo "FOUND: $path"
-            else
-              echo "MISSING: $path"
-            fi
-          done
+          echo "========== SEARCH BACKUP PACKAGE =========="
+          find . -maxdepth 8 -type d -name "backup" -print
+
+          echo "========== PYTHON INIT FILES =========="
+          find . -maxdepth 5 -type f -name "__init__.py" -print
+
+          echo "========== DIAGNOSTIC COMPLETED =========="
