@@ -18,3 +18,8 @@ __pycache__/
 node_modules/
 frontend/dist/
 frontend/tsconfig.tsbuildinfo
+
+# Backup and private key material
+*.pem
+*.enc
+*.zip

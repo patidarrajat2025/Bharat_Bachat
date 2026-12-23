@@ -127,6 +127,29 @@ export const api={
  changePassword:(body:any)=>request<any>('/auth/change-password',{method:'POST',body:JSON.stringify(body)}),
  tenants:()=>request<Tenant[]>('/super-admin/tenants'),
  userActivity:()=>request<Array<{userId:string;name:string;lastLoginAt:string}>>('/super-admin/user-activity'),
+ backupHistory:()=>request<{items:any[]}>('/super-admin/backups'),
+ backupStatus:()=>request<any>('/super-admin/backups/status'),
+ createBackup:async(backupType:'manual'|'automatic')=>{
+   const token=localStorage.getItem('bb-token');
+   const response=await fetch(`${BASE}/super-admin/backups?backup_type=${encodeURIComponent(backupType)}`,{method:'POST',headers:{Authorization:`Bearer ${token}`}});
+   if(!response.ok){const body=await response.json().catch(()=>({}));throw new Error(typeof body.detail==='string'?body.detail:`Backup failed (${response.status})`)}
+   if(backupType==='manual'){
+     const blob=await response.blob();
+     const disposition=response.headers.get('Content-Disposition')||'';
+     const match=disposition.match(/filename="?([^";]+)"?/i);
+     return {blob,filename:match?.[1]||'BharatBachat_Full_Backup.zip'};
+   }
+   return await response.json();
+ },
+ downloadBackup:async(backupId:string)=>{
+   const token=localStorage.getItem('bb-token');
+   const response=await fetch(`${BASE}/super-admin/backups/${encodeURIComponent(backupId)}/download`,{headers:{Authorization:`Bearer ${token}`}});
+   if(!response.ok){const body=await response.json().catch(()=>({}));throw new Error(typeof body.detail==='string'?body.detail:`Download failed (${response.status})`)}
+   const blob=await response.blob();
+   const disposition=response.headers.get('Content-Disposition')||'';
+   const match=disposition.match(/filename="?([^";]+)"?/i);
+   return {blob,filename:match?.[1]||`BharatBachat_${backupId}.zip`};
+ },
  pushPublicKey:()=>request<{public_key:string;configured:boolean}>('/push/public-key'),
  savePushSubscription:(subscription:any)=>request<any>('/push/subscribe',{method:'POST',body:JSON.stringify({subscription})}),
  pushSettings:()=>request<any>('/push/settings'),

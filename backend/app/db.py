@@ -11,7 +11,7 @@ client = None
 db = None
 
 
-async def connect_db():
+async def connect_db(initialize_indexes: bool = True):
     global client, db
     client = AsyncIOMotorClient(
         settings.mongodb_uri,
@@ -28,7 +28,8 @@ async def connect_db():
     )
     await client.admin.command("ping")
     db = client[settings.mongodb_db]
-    await create_indexes()
+    if initialize_indexes:
+        await create_indexes()
 
 
 async def close_db():
@@ -90,6 +91,9 @@ async def create_indexes():
     await d.expenses.create_index([("tenant_id", 1), ("idempotency_key", 1)], unique=True, partialFilterExpression={"idempotency_key":{"$type":"string"}}, name="tenant_expense_idempotency_unique")
     await d.operation_locks.create_index("operation_key", unique=True, name="operation_lock_unique")
     await d.operation_locks.create_index("expires_at", expireAfterSeconds=0, name="operation_lock_ttl")
+    await d.backup_runs.create_index([("created_at", -1)], name="backup_runs_created_desc")
+    await d.backup_runs.create_index([("status", 1), ("created_at", -1)], name="backup_runs_status_created")
+    await d.backup_settings.create_index([("updated_at", -1)], name="backup_settings_updated_desc")
     # A sparse unique index still indexes explicit null values, which caused
     # E11000 on existing production data. Keep uniqueness only for real refs.
     ref_index = await d.transactions.index_information()

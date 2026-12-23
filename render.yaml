@@ -27,6 +27,93 @@ services:
         sync: false
       - key: MAX_UPLOAD_MB
         value: "5"
+      - key: BACKUP_ENABLED
+        value: "true"
+      - key: BACKUP_RETENTION_DAYS
+        value: "30"
+      - key: GOOGLE_DRIVE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_DRIVE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_DRIVE_REFRESH_TOKEN
+        sync: false
+      - key: BACKUP_ENCRYPTION_KEY
+        sync: false
+
+  - type: cron
+    name: bharat-bachat-backup-daily
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m app.backup.cli --label daily
+    schedule: "30 20 * * *"
+    envVars:
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB
+        value: bharat_bachat
+      - key: BACKUP_ENABLED
+        value: "true"
+      - key: BACKUP_RETENTION_DAYS
+        value: "30"
+      - key: GOOGLE_DRIVE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_DRIVE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_DRIVE_REFRESH_TOKEN
+        sync: false
+      - key: BACKUP_ENCRYPTION_KEY
+        sync: false
+
+  - type: cron
+    name: bharat-bachat-backup-cycle-close
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m app.backup.cli --label cycle-close
+    schedule: "30 17 10 * *"
+    envVars:
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB
+        value: bharat_bachat
+      - key: BACKUP_ENABLED
+        value: "true"
+      - key: BACKUP_RETENTION_DAYS
+        value: "30"
+      - key: GOOGLE_DRIVE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_DRIVE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_DRIVE_REFRESH_TOKEN
+        sync: false
+      - key: BACKUP_ENCRYPTION_KEY
+        sync: false
+
+  - type: cron
+    name: bharat-bachat-backup-monthly-verified
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m app.backup.cli --label monthly-verified
+    schedule: "30 23 10 * *"
+    envVars:
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB
+        value: bharat_bachat
+      - key: BACKUP_ENABLED
+        value: "true"
+      - key: BACKUP_RETENTION_DAYS
+        value: "30"
+      - key: GOOGLE_DRIVE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_DRIVE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_DRIVE_REFRESH_TOKEN
+        sync: false
+      - key: BACKUP_ENCRYPTION_KEY
+        sync: false
 
   - type: web
     name: bharat-bachat-web

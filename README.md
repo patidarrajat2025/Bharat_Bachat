@@ -33,3 +33,7 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8080
 ```
 
 See `ARCHITECTURE.md` and `LOCAL_AND_RENDER_SETUP.md` for environment configuration.
+
+## Database backups and recovery
+
+See [BACKUP_SETUP_AND_RECOVERY.md](BACKUP_SETUP_AND_RECOVERY.md) for Google Drive OAuth setup, Render Cron schedules, Super Admin backup controls, retention, and MongoDB restore instructions.

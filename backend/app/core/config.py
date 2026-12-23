@@ -25,6 +25,15 @@ class Settings(BaseSettings):
     cloudinary_api_secret: str = ""
     cloudinary_url: str = ""
 
+    # Google Drive backup credentials are supplied only through Render env vars.
+    google_drive_client_id: str = ""
+    google_drive_client_secret: str = ""
+    google_drive_refresh_token: str = ""
+    google_drive_backup_folder_id: str = ""
+    backup_encryption_key: str = ""
+    backup_enabled: bool = True
+    backup_retention_days: int = 30
+
 
     model_config = SettingsConfigDict(
         env_file=(Path(__file__).resolve().parents[2] / ".env",),
@@ -58,4 +67,3 @@ if raw.startswith("cloudinary://"):
     settings.cloudinary_api_secret = u.password or settings.cloudinary_api_secret
     settings.cloudinary_cloud_name = u.hostname or settings.cloudinary_cloud_name
 
-if not settings.mongodb_uri or not settings.jwt_secret: raise RuntimeError("MONGODB_URI/MONGO_URL and JWT_SECRET are required")

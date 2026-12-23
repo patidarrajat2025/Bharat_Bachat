@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if not settings.mongodb_uri or not settings.jwt_secret:
+        raise RuntimeError("MONGODB_URI/MONGO_URL and JWT_SECRET are required")
     await connect_db()
     db = get_db()
     if not await db.users.find_one({"phone": settings.seed_superadmin_phone}):
